@@ -219,6 +219,72 @@ _LOOP_GUARD_BLOCK_RE = re.compile(
 )
 _EXPECTED_REFUSAL_CLASSES = ("question_gate", "security_scan", "loop_guard", "stale_write")
 
+# --- loop-guard nudge census (issue #351) ------------------------------------
+# The loop guard never emits a tool result: its interventions are appended as
+# ``user`` messages (``agent/turn_iteration_prep.py`` appends ``_lg_nudge`` at
+# role="user"). ``_expected_refusal_class`` is called only from the tool-result
+# loop and refuses to read unstructured text on purpose, so the guard firing is
+# invisible to it — in one measured corpus 3,394 recorded guard messages were
+# published as 69 ``loop_guard`` refusals, a ~98% blind spot in the very
+# instrument the pipeline ranks work from.
+#
+# This is a SECOND, equally explicit pass with the same no-raw-text contract:
+# a nudge is bucketed from the fixed, guard-authored phrase at its head, never
+# by scanning prose for words like "refused". Published as
+# ``refusals_by_class_user_role`` BESIDE the tool-envelope census — never merged
+# into it: one counts a gate refusing a tool call (denominator: tool calls), the
+# other the guard refusing to continue (denominator: assistant turns).
+_LOOP_GUARD_NUDGE_RULES: Tuple[Tuple[str, str], ...] = (
+    # ORDER MATTERS: the "You have called `tool`" family has three flavours and
+    # the most specific diagnosis must win, or every re-read is filed as a plain
+    # repetition. Needles are matched inside the lead sentence only.
+    # Named shapes below were read from 4,344 live guard messages, not guessed:
+    # a table built from the source's most likely wording left 644 of them in
+    # `other` because the guard phrases these differently than its own comments.
+    ("semantic test loop", "semantic_test_loop"),
+    ("dead-end detected", "dead_end"),
+    ("same path/offset/limit", "repeated_read"),
+    ("non-retryable", "non_retryable"),
+    ("second refusal detected", "safety_refusal"),
+    ("refusal detected", "safety_refusal"),
+    ("do not retry or bypass", "safety_refusal"),
+    ("unattended cron session stuck", "cron_hard_stop"),
+    ("has been failing", "repeated_failure"),
+    ("has failed", "repeated_failure"),
+    ("you have called `", "repeated_call"),
+)
+#: How much of the nudge a rule may look at. The guard's diagnosis is its lead
+#: sentence; past this the message starts QUOTING tool output, and a needle found
+#: down there would be a bucket chosen by the failure instead of by the guard.
+_LOOP_GUARD_NUDGE_HEAD_CHARS = 200
+#: Bucket for a nudge whose phrasing this table does not yet name. Kept explicit
+#: rather than dropped so a NEW guard message shape shows up as ``other`` in the
+#: census instead of silently vanishing — the failure #351 itself was.
+_LOOP_GUARD_NUDGE_OTHER = "other"
+
+
+def _loop_guard_nudge_class(content: Any) -> Optional[str]:
+    """Bucket a loop-guard intervention from its own leading phrase (#351).
+
+    Returns a class name when ``content`` IS a loop-guard nudge (a ``user``
+    message opening with ``[loop-guard]``), else ``None``.
+
+    Only the head of the message is read, exactly as a structured envelope is
+    read by field: a page of prose that happens to *quote* a guard message is not
+    a guard intervention, so the marker must start the content.
+    """
+    if not isinstance(content, str):
+        return None
+    stripped = content.lstrip()
+    if not stripped.startswith(_LOOP_GUARD_MARK):
+        return None
+    body = stripped[len(_LOOP_GUARD_MARK) :].strip().lower()
+    head = body[:_LOOP_GUARD_NUDGE_HEAD_CHARS]
+    for needle, cls in _LOOP_GUARD_NUDGE_RULES:
+        if needle in head:
+            return cls
+    return _LOOP_GUARD_NUDGE_OTHER
+
 # --- refusal-recovery detection (issue #1366, Child B of #1327) --------------
 # #1356 told the agent to propose an alternative path before refusing for a
 # missing capability. _REFUSAL_RE alone cannot tell whether it did: "I can't do
@@ -835,6 +901,10 @@ def scan_messages(messages) -> Dict[str, Any]:
     # visible and auditable instead of merely disappearing from the rate).
     tool_expected_refusals: Counter = Counter()
     refusals_by_class: Counter = Counter()
+    # (#351) The guard's OWN interventions, counted from ``user`` rows. A separate
+    # Counter on purpose — see ``_LOOP_GUARD_NUDGE_RULES`` for why these can
+    # never be folded into the envelope census above.
+    refusals_by_class_user_role: Counter = Counter()
     expected_refusal_by_reason: Dict[str, Dict[str, int]] = {}
     # Per-tool CALL counts (#317) — the denominator a failure *rate* needs.
     # Two independent observations are kept because neither alone is complete:
@@ -914,6 +984,12 @@ def scan_messages(messages) -> Dict[str, Any]:
                         _by_reason[reason] = _by_reason.get(reason, 0) + 1
             if failed and isinstance(content, str) and _TIMEOUT_RE.search(content):
                 timeouts += 1
+        elif role == "user":
+            # (#351) The loop guard's interventions live here, not in a tool
+            # result — the census above is blind to them by construction.
+            nudge_class = _loop_guard_nudge_class(obj.get("content"))
+            if nudge_class is not None:
+                refusals_by_class_user_role[nudge_class] += 1
 
     repeated = {t: n for t, n in max_runs.items() if n >= _REPEAT_THRESHOLD}
     tool_calls = {
@@ -927,6 +1003,9 @@ def scan_messages(messages) -> Dict[str, Any]:
         # the per-class breakdown the digest republishes as ``refusals_by_class``.
         "tool_failures_expected_refusal": dict(tool_expected_refusals),
         "refusals_by_class": dict(refusals_by_class),
+        # (#351) Guard interventions from ``user`` rows — published beside the
+        # envelope census, never merged into it.
+        "refusals_by_class_user_role": dict(refusals_by_class_user_role),
         "expected_refusal_by_reason": expected_refusal_by_reason,
         "tool_calls": tool_calls,
         "timeouts": timeouts,
@@ -1028,6 +1107,9 @@ def build_digest(
     # rate can be stated net while the gross figure stays auditable.
     refusals_by_tool: Counter = Counter()
     refusals_by_class: Counter = Counter()
+    # (#351) Guard interventions from ``user`` rows — its own block, never folded
+    # into ``refusals_by_class``: different numerator, different denominator.
+    refusals_by_class_user_role: Counter = Counter()
     refusal_reasons: Dict[str, Dict[str, int]] = {}
     calls: Counter = Counter()  # tool -> call count, the rate denominator (#317)
     timeouts = 0
@@ -1054,6 +1136,8 @@ def build_digest(
         # (#331) designed-refusal bookkeeping, merged the same way.
         refusals_by_tool.update(s.get("tool_failures_expected_refusal", {}))
         refusals_by_class.update(s.get("refusals_by_class", {}))
+        # (#351) the guard's interventions, merged on their own side.
+        refusals_by_class_user_role.update(s.get("refusals_by_class_user_role", {}))
         for tool, reasons in s.get("expected_refusal_by_reason", {}).items():
             if not isinstance(reasons, dict):
                 continue
@@ -1223,6 +1307,12 @@ def build_digest(
             "tool_failures_gross": tool_failures_gross,
             "tool_failures_by_reason_gross": failures_by_reason,
             "refusals_by_class": dict(refusals_by_class.most_common()),
+            # (#351) The guard's own interventions, beside the envelope census.
+            # A run can be ended by this class far more often than by any gate
+            # refusal, and it was previously unreportable here.
+            "refusals_by_class_user_role": dict(
+                refusals_by_class_user_role.most_common()
+            ),
             # Denominator of every published rate (#317). A rate must never be
             # quoted without its base, so both are emitted together.
             "tool_calls": tool_calls,
