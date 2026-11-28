@@ -96,6 +96,22 @@ def compute_funnel(
     def _as_dict(x: Any) -> Dict[str, Any]:
         return x if isinstance(x, dict) else {}
 
+    def _first_int(mapping: Dict[str, Any], *keys: str) -> Optional[int]:
+        """First key present with an int-able value, else None (#461).
+
+        Inflow numbers are read this way because the producers renamed keys twice
+        and the reader kept quoting the old names: three of the four inflow
+        figures were structurally 0 for 122 consecutive rows, so every rate built
+        on them was unfalsifiable rather than merely quiet.
+        """
+        for key in keys:
+            if key in mapping:
+                try:
+                    return int(mapping[key])
+                except (TypeError, ValueError):
+                    continue
+        return None
+
     def _stage_load(stage_name: str, path: Path) -> Any:
         """Load a stage report, checkpointing it when durability is opted in."""
         if durability_registry is not None:
@@ -142,13 +158,19 @@ def compute_funnel(
     if isinstance(introspection_raw, list):
         patterns = introspection_raw
     else:
-        patterns = _as_dict(introspection_raw).get("patterns_found") or []
-    # The issues stage has historically emitted several keys for the same list.
-    # Canonical is ``issues_created``; aliases are ``created`` and
-    # ``proposals_filed`` (used briefly around 2026-07-05). Count any of them so
-    # a schema rename never silently zeros the funnel.
+        # The introspection stage writes ``patterns``. ``patterns_found`` was a
+        # guessed name, and reading it alone made this metric 0 on every artifact
+        # that followed (#461). Producer's key first, shim second.
+        _intro = _as_dict(introspection_raw)
+        patterns = _intro.get("patterns") or _intro.get("patterns_found") or []
+    # The issues stage has emitted four keys for the same list, and renamed again
+    # on 2026-11-24 to ``issues`` (plus an int ``filed_count``) without the reader
+    # following — so this metric read 0 on 11-24/25/26 while the stage filed one
+    # report a day (#461). ``issues`` is canonical now; older names stay readable
+    # for artifacts already on disk.
     created = (
-        issues.get("issues_created")
+        issues.get("issues")
+        or issues.get("issues_created")
         or issues.get("created")
         or issues.get("proposals_filed")
         or []
@@ -187,6 +209,30 @@ def compute_funnel(
             "installed there (scripts/register_evolution_cron.py deploys them)."
         )
 
+    # --- inflow counts (#461) -------------------------------------------------
+    # No stage ever wrote ``total_proposals``. Reading a key with no producer is
+    # not a quiet metric, it is an unmeasurable one: both inflow figures were 0 in
+    # 122/122 rows, so every ratio built on them was arithmetic on a zero. Derive
+    # them from keys a producer actually writes, keeping an explicit override for
+    # any future producer that states the figure itself.
+    filed_n = _first_int(issues, "filed_count")
+    declined_n = _first_int(issues, "declined_count")
+    passed_filter = _first_int(issues, "proposals_passed_filter")
+    total_proposals = _first_int(issues, "total_proposals")
+    if passed_filter is None:
+        # DECIDED (#461): "passed filter" means a proposal that cleared triage
+        # and was filed. The tree never defined the field, so this fixes its
+        # meaning rather than guessing at one; a producer that knows better wins.
+        passed_filter = (
+            filed_n if filed_n is not None else (len(created) if isinstance(created, list) else 0)
+        )
+    if total_proposals is None:
+        # Everything that entered triage = what was filed + what was declined.
+        total_proposals = int(passed_filter or 0) + int(declined_n or 0)
+    issues_created_n = (
+        filed_n if filed_n is not None else (len(created) if isinstance(created, list) else 0)
+    )
+
     return {
         "delegation_escalation": (
             escalation_summary(evolution_dir / "trajectories", date)
@@ -195,9 +241,9 @@ def compute_funnel(
         ),
         "date": date,
         # inflow
-        "research_proposals": int(issues.get("total_proposals", 0) or 0),
-        "proposals_passed_filter": int(issues.get("proposals_passed_filter", 0) or 0),
-        "issues_created": len(created) if isinstance(created, list) else 0,
+        "research_proposals": total_proposals,
+        "proposals_passed_filter": passed_filter,
+        "issues_created": issues_created_n,
         "introspection_patterns": len(patterns) if isinstance(patterns, list) else 0,
         # triage / selection
         "selected": len(selected) if isinstance(selected, list) else 0,
