@@ -116,3 +116,54 @@ def test_fenced_mcp_row_keeps_a_balanced_fence_under_the_preview_cap() -> None:
     assert seed.index("</untrusted_tool_result>") < seed.index("[ASSISTANT]\ndone")
     # The preview still carries payload, i.e. the row was truncated, not emptied.
     assert "x" * 20 in seed
+
+
+def test_fenced_row_with_trailing_annotation_keeps_exactly_one_closing_tag() -> None:
+    """A long annotation after the fence must not produce a SECOND closing tag (#452).
+
+    ``make_tool_result_message`` appends a trusted annotation — a diagnostic suffix or a
+    ``[tool_error]`` anomaly line — *after* the untrusted wrapper. When the payload is short and
+    that annotation carries the row past the cap, the genuine closing tag is already inside the
+    cut, so re-closing the block emitted two closers for one opener.
+    """
+    from agent.codex_runtime_history_seed import _TOOL_RESULT_PREVIEW_CHARS, _preview_tool_text
+    from agent.tool_dispatch_helpers import make_tool_result_message
+
+    fenced = make_tool_result_message("mcp.s.t", "y" * 40, "c")["content"]
+    row = fenced + "\n\n[tool_error] Broken payload (type=empty). Retry with a literal."
+    assert len(row) > _TOOL_RESULT_PREVIEW_CHARS
+
+    out = _preview_tool_text(row)
+    assert out.count("<untrusted_tool_result") == 1
+    assert out.count("</untrusted_tool_result>") == 1
+    assert len(out) <= _TOOL_RESULT_PREVIEW_CHARS + 2
+    # The complete fence survives whole; only the annotation past it is truncated.
+    assert "y" * 40 in out
+    assert out.rstrip().endswith("…")
+
+
+def test_preview_keeps_one_open_and_one_close_for_every_input() -> None:
+    """Invariant sweep: the preview NEVER leaves a tag unbalanced, whatever the split.
+
+    An empty payload comes back from ``make_tool_result_message`` as a diagnostic line with no
+    fence at all, so the universal invariant is equality of the two tag counts; a *fenced* row
+    must additionally survive with exactly one of each.
+    """
+    from agent.codex_runtime_history_seed import _TOOL_RESULT_PREVIEW_CHARS, _preview_tool_text
+    from agent.tool_dispatch_helpers import make_tool_result_message
+
+    fenced_rows = 0
+    for payload_len in range(0, 700, 31):
+        for annotation_len in range(0, 700, 97):
+            row = make_tool_result_message("mcp.s.t", "y" * payload_len, "c")["content"]
+            row += "\n\n[tool_error] " + "e" * annotation_len
+            out = _preview_tool_text(row)
+            opens, closes = out.count("<untrusted_tool_result"), out.count("</untrusted_tool_result>")
+            assert opens == closes, (payload_len, annotation_len, opens, closes)
+            assert len(out) <= _TOOL_RESULT_PREVIEW_CHARS + 2, (payload_len, annotation_len)
+            if row.startswith("<untrusted_tool_result"):
+                fenced_rows += 1
+                assert (opens, closes) == (1, 1), (payload_len, annotation_len, opens, closes)
+    # The sweep must actually have exercised fenced rows, or it proves nothing.
+    assert fenced_rows > 100
+
