@@ -56,6 +56,13 @@ def _preview_tool_text(text: str) -> str:
     body_at += len(_FENCE_PROLOGUE_SEP)
     tail = " …\n" + _FENCE_CLOSE
     budget = _TOOL_RESULT_PREVIEW_CHARS - len(tail)
+    close_end = close_at + len(_FENCE_CLOSE)
+    # The complete fence may end at or before the cap while a trailing annotation (a trusted
+    # ``diagnostic_suffix``/``payload_anomaly`` line appended after the wrapper) pushes the row
+    # over it. Cutting blind there leaves the genuine closing tag inside the prefix and appends
+    # a second one — two closers for one opener. Keep the fence whole, truncate what follows.
+    if close_end <= budget:
+        return text[:close_end] + " …"
     if budget <= body_at:  # prologue alone fills the cap: keep it whole and drop the payload
         return text[:body_at].rstrip() + tail
     return text[:budget] + tail
