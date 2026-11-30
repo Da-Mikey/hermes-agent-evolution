@@ -161,6 +161,67 @@ def test_latest_file_returns_most_recent(tmp_path):
     assert result == new
 
 
+def test_latest_file_prefers_canonical_cycle_date_over_newer_mtime(tmp_path):
+    """#475: a later same-day foreign-domain artifact must not win.
+
+    Reproduces the live failure: research/YYYY-MM-DD.md (morning) and
+    research/YYYY-MM-DD-cosplay.md (evening). mtime ordering hands the triage
+    the cosplay report; canonical-name resolution must keep the evolution one.
+    """
+    import os
+
+    d = tmp_path / "research"
+    d.mkdir()
+    canonical = d / "2026-11-29.md"
+    foreign = d / "2026-11-29-cosplay.md"
+    canonical.write_text("# evolution research\n")
+    foreign.write_text("# cosplay market report\n")
+    os.utime(canonical, (1, 1))
+    os.utime(foreign, (2, 2))  # the foreign report is strictly newer
+
+    assert _latest_file(d) == foreign  # mtime-only behaviour, the defect
+    assert _latest_file(d, cycle_date="2026-11-29") == canonical
+
+
+def test_latest_file_falls_back_to_mtime_without_canonical(tmp_path):
+    """No file for the cycle date at all → newest mtime still wins (no regression)."""
+    import os
+
+    d = tmp_path / "research"
+    d.mkdir()
+    older = d / "2026-11-27.md"
+    newer = d / "2026-11-28-cosplay.md"
+    older.write_text("a")
+    newer.write_text("b")
+    os.utime(older, (1, 1))
+    os.utime(newer, (2, 2))
+
+    assert _latest_file(d, cycle_date="2026-11-29") == newer
+
+
+def test_local_triage_reads_canonical_research_sidecar(tmp_path):
+    """End-to-end: the triage must record the canonical research artifact."""
+    import os
+    from datetime import datetime, timezone
+
+    evo = tmp_path / "evolution"
+    research = evo / "research"
+    research.mkdir(parents=True)
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    canonical = research / f"{today}.md"
+    foreign = research / f"{today}-cosplay.md"
+    canonical.write_text("# evolution research\n")
+    foreign.write_text("# cosplay market report\n")
+    os.utime(canonical, (1, 1))
+    os.utime(foreign, (2, 2))
+
+    result = run_local_triage(evo)
+    assert result["sidecars_read"]["research"] == str(canonical), (
+        "triage consumed a foreign-domain sidecar: "
+        + result["sidecars_read"]["research"]
+    )
+
+
 def test_read_sidecar_json(tmp_path):
     f = tmp_path / "test.json"
     f.write_text('{"key": "value"}')
