@@ -44,17 +44,27 @@ def coerce_tool_args(tool_name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         is_container = isinstance(value, (list, tuple))
 
         # ── Stringified-array guard for string-typed params (#1681) ──
+        # Only a param that can actually hold a list (union schema) or that names a
+        # path/URL may be "repaired". A bare string param such as ``content``
+        # legitimately begins with '[' — a systemd unit's ``[Unit]``, an INI/TOML
+        # document, a markdown list — and commas inside it are punctuation, not list
+        # separators. Extracting a "first element" there silently truncated the value
+        # while the tool still reported verified=true (2026-11-30: a .service file
+        # landed as its first comma-clause with the leading '[' stripped, and systemd
+        # read LoadState=bad-setting with no ExecStart for a day).
         _expected_types = (
             {expected} if isinstance(expected, str) else set(expected or [])
         )
         _accepts_string = "string" in _expected_types
         _accepts_array = "array" in _expected_types
+        _may_hold_list = _accepts_array or _is_path_like_param(key)
         if (
             _accepts_string
             and isinstance(value, str)
+            and _may_hold_list
             and (
                 value.lstrip().startswith("[")
-                or ("," in value and _is_path_like_param(key))
+                or "," in value
             )
         ):
             if _accepts_array:

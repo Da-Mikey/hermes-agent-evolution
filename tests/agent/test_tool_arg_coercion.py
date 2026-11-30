@@ -209,6 +209,36 @@ class TestCoerceToolArgs:
             result = coerce_tool_args("test_tool", args)
             assert result["content"] == "line one, line two, line three"
 
+    def test_content_starting_with_bracket_not_truncated(self):
+        """A plain string param whose value STARTS with '[' is not a list.
+
+        Regression (2026-11-30): write_file's ``content`` for a systemd unit
+        (``[Unit]\\nDescription=... (scratch, deleted after use)\\n...``) was
+        reduced to its first comma-delimited clause with the leading '[' stripped
+        — 537 bytes landed as 68 — while the tool still returned verified=true,
+        so a broken unit landed silently and systemd read LoadState=bad-setting.
+        A string param must pass through byte-for-byte.
+        """
+        unit = (
+            "[Unit]\n"
+            "Description=Probe unit for the write-path integrity check (scratch, deleted after use)\n"
+            "Documentation=file:/home/mike/.hermes/cache/scratch/wf-probe.service\n"
+            "WantedBy=default.target\n"
+        )
+        schema = self._mock_schema({"content": {"type": "string"}})
+        with patch("model_tools.registry.get_schema", return_value=schema):
+            result = coerce_tool_args("test_tool", {"content": unit})
+            assert result["content"] == unit
+            assert len(result["content"]) == len(unit)
+
+    def test_path_param_bracket_list_still_extracts_first(self):
+        """CONTROL — the #1681 repair still fires for a path-like param, so the
+        guard above did not simply switch the whole coercer off."""
+        schema = self._mock_schema({"path": {"type": "string"}})
+        with patch("model_tools.registry.get_schema", return_value=schema):
+            result = coerce_tool_args("test_tool", {"path": "[path/a, path/b]"})
+            assert result["path"] == "path/a"
+
     def test_stringified_array_on_union_string_array_parsed_as_list(self):
         """Union type ['string', 'array'] — array branch fires first.
 
