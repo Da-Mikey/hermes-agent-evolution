@@ -1,6 +1,8 @@
 """Owned POSIX command handle with separate workload and supervisor lifetimes."""
 
 import contextlib
+from datetime import datetime, timezone
+import json
 import logging
 import math
 import os
@@ -25,6 +27,43 @@ def spawn_owned_process(args, **kwargs):
 # payload of the tool call has not run and cannot run twice.
 _OWNER_STARTUP_ATTEMPTS = 2
 _OWNER_STARTUP_RETRY_DELAY = 0.05
+
+# #417 — a supervisor that dies inside the handshake window leaves nothing behind: the
+# exception carries the short message the failure classifier keys on (deliberately — see the
+# rework brief on #417), the supervisor's stderr sits on a pipe nobody drains, and the gateway
+# log rotates away. So an occurrence could not be diagnosed after the fact. Every failed
+# attempt now appends one JSON record: attempt index, exit status, stderr tail, interpreter,
+# cwd and handshake duration. The file doubles as the supervisor restart timeline, both within
+# a spawn (attempt 1 → attempt 2) and across runs.
+_OWNER_FAILURE_LOG_NAME = "local-process-owner-failures.jsonl"
+_OWNER_FAILURE_LOG_MAX_BYTES = 1024 * 1024
+_OWNER_STDERR_TAIL_LIMIT = 320
+
+
+def owner_failure_log_path() -> Path:
+    """Durable location of the owner-failure records (``$HERMES_HOME/state/``)."""
+    try:
+        from hermes_constants import get_hermes_home
+
+        home = Path(get_hermes_home())
+    except Exception:
+        home = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
+    return home / "state" / _OWNER_FAILURE_LOG_NAME
+
+
+def _append_owner_failure(record: dict) -> None:
+    """Append one JSON line, rotating a file that has grown too large. Never raises."""
+    try:
+        path = owner_failure_log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            if path.stat().st_size > _OWNER_FAILURE_LOG_MAX_BYTES:
+                path.replace(path.with_name(path.name + ".1"))
+        line = json.dumps(record, sort_keys=True, default=str)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except Exception:  # diagnostics must never break a spawn
+        logger.debug("owner-failure record could not be written", exc_info=True)
 
 
 class _OwnerStartupRace(RuntimeError):
@@ -57,10 +96,17 @@ class LocalProcessHandle:
     def _open_with_retry(self, args, kwargs):
         """Spawn the lifetime owner, replaying ONCE if it dies before READY."""
         for attempt in range(1, _OWNER_STARTUP_ATTEMPTS + 1):
+            started_at = time.monotonic()
             try:
                 self._open_once(args, kwargs)
                 return
             except _OwnerStartupRace as exc:
+                # #417 — capture durably BEFORE deciding to replay, and leave the exception
+                # text exactly as it is: the classifier keys on that message, and appending a
+                # stderr tail to it can reclassify a startup race as a permission error.
+                self._record_owner_failure(
+                    attempt=attempt, exc=exc, started_at=started_at
+                )
                 if attempt >= _OWNER_STARTUP_ATTEMPTS:
                     raise
                 logger.warning(
@@ -68,6 +114,77 @@ class LocalProcessHandle:
                     exc,
                 )
                 time.sleep(_OWNER_STARTUP_RETRY_DELAY)
+
+    def _owner_stderr_tail(self, limit: int = _OWNER_STDERR_TAIL_LIMIT) -> str:
+        """Best-effort tail of the dead supervisor's stderr; ``""`` when unavailable.
+
+        Read only after the owner has exited: the pipe is then at EOF with its bytes already
+        buffered, so ``os.read`` cannot block on a live writer. A live owner is left alone —
+        draining its stderr would steal the workload's output.
+        """
+        owner = self._owner
+        if owner is None or owner.stderr is None or owner.poll() is None:
+            return ""
+        try:
+            fd = owner.stderr.fileno()
+        except (OSError, ValueError):
+            return ""
+        chunks: list[bytes] = []
+        total = 0
+        while total < limit:
+            try:
+                chunk = os.read(fd, limit - total)
+            except OSError:
+                break
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        text = b"".join(chunks).decode("utf-8", "replace")
+        return " ".join(text.split())[:limit]
+
+    def _owner_failure_record(
+        self, *, attempt: int, exc: BaseException, started_at: float
+    ) -> dict:
+        """One JSON-serialisable record describing a handshake that lost its supervisor."""
+        owner = self._owner
+        record: dict = {
+            "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "event": "owner_startup_race",
+            "attempt": attempt,
+            "max_attempts": _OWNER_STARTUP_ATTEMPTS,
+            "message": str(exc),
+            "handshake_ms": round((time.monotonic() - started_at) * 1000, 1),
+            "supervisor_pid": None,
+            "supervisor_returncode": None,
+            "supervisor_stderr_tail": "",
+            "python": sys.executable,
+            "cwd": None,
+        }
+        if owner is not None:
+            record["supervisor_pid"] = owner.pid
+            with contextlib.suppress(Exception):
+                record["supervisor_returncode"] = owner.poll()
+            with contextlib.suppress(Exception):
+                record["supervisor_stderr_tail"] = self._owner_stderr_tail()
+        try:
+            record["cwd"] = os.getcwd()
+        except OSError:
+            pass
+        return record
+
+    def _record_owner_failure(
+        self, *, attempt: int, exc: BaseException, started_at: float
+    ) -> None:
+        """Persist the failure diagnostics. Diagnostics never break a spawn."""
+        try:
+            _append_owner_failure(
+                self._owner_failure_record(
+                    attempt=attempt, exc=exc, started_at=started_at
+                )
+            )
+        except Exception:
+            logger.debug("owner-failure record could not be built", exc_info=True)
 
     def _open_once(self, args, kwargs):
         """Spawn the owner and complete the READY/STARTED handshake."""
@@ -77,12 +194,25 @@ class LocalProcessHandle:
         self._owner = None
         try:
             self._owner = subprocess.Popen(
-                [sys.executable, "-I", str(Path(__file__).with_name("local_process_owner.py")),
-                 str(child.fileno()), *args],
-                pass_fds=(child.fileno(),), close_fds=True, start_new_session=False, **kwargs)
+                [
+                    sys.executable,
+                    "-I",
+                    str(Path(__file__).with_name("local_process_owner.py")),
+                    str(child.fileno()),
+                    *args,
+                ],
+                pass_fds=(child.fileno(),),
+                close_fds=True,
+                start_new_session=False,
+                **kwargs,
+            )
             child.close()
             self.pid = self._owner.pid
-            self.stdin, self.stdout, self.stderr = self._owner.stdin, self._owner.stdout, self._owner.stderr
+            self.stdin, self.stdout, self.stderr = (
+                self._owner.stdin,
+                self._owner.stdout,
+                self._owner.stderr,
+            )
             parent.settimeout(5)
             if self._startup_line(retryable=True) != b"READY":
                 raise _OwnerStartupRace("Local process owner failed to initialize")
@@ -155,7 +285,9 @@ class LocalProcessHandle:
                     self._returncode = owner_code or 127
                 if self._state == "owned" and not self._owner_failed:
                     self._owner_failed = True
-                    logger.warning("Local process cleanup incomplete: lifetime owner exited unexpectedly")
+                    logger.warning(
+                        "Local process cleanup incomplete: lifetime owner exited unexpectedly"
+                    )
             # An adopted parent's exit is not completed cancellation while its
             # owned children remain. Keep the registry reader/list/kill handle.
             return None if self._cleanup_pending else self._returncode
@@ -173,9 +305,13 @@ class LocalProcessHandle:
             if self._closed:
                 return False
             try:
-                return self._control.send(command) == len(command)  # bounded nonblocking frame
+                return self._control.send(command) == len(
+                    command
+                )  # bounded nonblocking frame
             except OSError:
-                logger.warning("Local process cleanup incomplete: lifetime owner unavailable")
+                logger.warning(
+                    "Local process cleanup incomplete: lifetime owner unavailable"
+                )
                 return False
 
     def terminate_owned(self, *, force=False, wait=True, term_grace=None):
@@ -191,7 +327,9 @@ class LocalProcessHandle:
                 return True
             self.poll()
             if self._owner_failed:
-                logger.warning("Local process cleanup incomplete: lifetime owner unavailable")
+                logger.warning(
+                    "Local process cleanup incomplete: lifetime owner unavailable"
+                )
                 return False
             self._state = "cancelled"
             if term_grace is not None and not force:
@@ -203,7 +341,9 @@ class LocalProcessHandle:
             if not self._send(command):
                 return self._owner.poll() is not None and not self._owner_failed
         if wait:
-            deadline = time.monotonic() + (2 * term_grace + 3 if term_grace is not None else 3)
+            deadline = time.monotonic() + (
+                2 * term_grace + 3 if term_grace is not None else 3
+            )
             while self._owner.poll() is None:
                 self.poll()
                 if term_grace == 0 and self._cleanup_incomplete:
@@ -214,7 +354,9 @@ class LocalProcessHandle:
                     # the separate hard-cleanup contract.
                     if term_grace is None:
                         self._close_control()
-                    logger.warning("Local process cleanup incomplete: lifetime owner did not finish")
+                    logger.warning(
+                        "Local process cleanup incomplete: lifetime owner did not finish"
+                    )
                     return False
                 time.sleep(0.01)
             self.poll()
@@ -237,7 +379,9 @@ class LocalProcessHandle:
         try:
             self._owner.wait(timeout=1)
         except subprocess.TimeoutExpired:
-            logger.warning("Local process cleanup incomplete: lifetime owner did not release")
+            logger.warning(
+                "Local process cleanup incomplete: lifetime owner did not release"
+            )
         finally:
             self._close_control()
 
