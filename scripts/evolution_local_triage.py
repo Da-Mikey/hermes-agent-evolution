@@ -49,8 +49,17 @@ except ImportError:  # pragma: no cover - standalone copy without the guard
 _SIDECAR_DIRS = ("issues", "introspection", "research")
 
 
-def _latest_file(directory: Path) -> Path | None:
-    """Return the most recently modified .json or .md file in a directory."""
+def _latest_file(directory: Path, cycle_date: str | None = None) -> Path | None:
+    """Return the sidecar for this cycle, newest mtime only as a fallback.
+
+    Canonical name beats mtime (#475). The sidecar directories are shared with
+    other producers: ``research/`` also receives family reports written in the
+    evening (``YYYY-MM-DD-cosplay.md``), so a pure mtime ordering hands the
+    triage a foreign-domain artifact on every day both exist — the stage still
+    emits a schema-valid report, which is why it went unnoticed for seven
+    cycles. When ``cycle_date`` is given, a file whose stem *is* that date wins
+    outright; mtime only decides between files that are all non-canonical.
+    """
     if not directory.is_dir():
         return None
     candidates = sorted(
@@ -58,7 +67,17 @@ def _latest_file(directory: Path) -> Path | None:
         key=lambda f: f.stat().st_mtime,
         reverse=True,
     )
-    return candidates[0] if candidates else None
+    if not candidates:
+        return None
+    if cycle_date:
+        canonical = [
+            f
+            for f in candidates
+            if f.stem == cycle_date or f.name.startswith(f"{cycle_date}.")
+        ]
+        if canonical:
+            return canonical[0]
+    return candidates[0]
 
 
 def _read_sidecar(path: Path) -> dict:
@@ -286,10 +305,11 @@ def run_local_triage(evolution_dir: Path, repo_root: Optional[Path] = None) -> d
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     resolved_repo = _resolve_repo_root(repo_root)
 
-    # Read latest sidecars
+    # Read latest sidecars — resolve by cycle date first (#475): a foreign-domain
+    # report written later the same day must not displace this cycle's artifact.
     sidecars = {}
     for subdir in _SIDECAR_DIRS:
-        latest = _latest_file(evolution_dir / subdir)
+        latest = _latest_file(evolution_dir / subdir, cycle_date=today)
         if latest:
             sidecars[subdir] = _read_sidecar(latest)
 
