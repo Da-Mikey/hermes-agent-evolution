@@ -1282,7 +1282,65 @@ class MemoryStore:
         path = self._path_for(target)
         previous_raw, read_ok = self._read_raw_checked(path)
         self._snapshot_before_write(target, previous_raw if read_ok else None)
+        self._note_write_usage(target, previous_raw if read_ok else "", self._entries_for(target))
         self._write_file(path, self._entries_for(target))
+
+    def _note_write_usage(
+        self, target: str, previous_raw: str, new_entries: List[str]
+    ) -> None:
+        """Record survival/recency evidence for the write about to land.
+
+        FAIL-OPEN by contract (same as snapshots): the sidecar is evidence for
+        the eviction policy, never a precondition for storing memory.
+        """
+        try:
+            from tools.memory_usage import note_write
+
+            def _display(stored: str) -> str:
+                return parse_provenance(parse_supersession(stored)[0])[0]
+
+            previous = MemoryStore._parse_entries(previous_raw) if previous_raw else []
+            note_write(
+                [_display(entry) for entry in previous],
+                [_display(entry) for entry in new_entries],
+            )
+        except Exception:
+            logger.debug("Memory usage sidecar update failed", exc_info=True)
+
+    def _log_evictions(
+        self,
+        target: str,
+        entries_snapshot: List[str],
+        evicted_texts: List[str],
+    ) -> None:
+        """Append this eviction's verdicts to the ledger. FAIL-OPEN.
+
+        Without it the policy's decisions are invisible: nothing would record
+        what was evicted, when, or with what score, so the rule could only be
+        trusted, never reviewed. The evicted text itself stays recoverable from
+        the store's snapshots; the ledger is for auditing the POLICY.
+        """
+        try:
+            from tools.memory_usage import digest, record_evictions
+
+            scores: Dict[str, float] = {}
+            trusts: Dict[str, str] = {}
+            if self.auto_evict_ranked:
+                for index, score in self._ranked_scored(entries_snapshot):
+                    display, _superseded = parse_supersession(entries_snapshot[index])
+                    text, _source, trust = parse_provenance(display)
+                    key = digest(text)
+                    scores[key] = score
+                    trusts[key] = trust
+            record_evictions(
+                target,
+                evicted_texts,
+                reason="ranked" if self.auto_evict_ranked else "fifo",
+                scores=scores,
+                trust_tiers=trusts,
+            )
+        except Exception:
+            logger.debug("Memory eviction ledger append failed", exc_info=True)
 
     def _snapshot_before_write(self, target: str, previous_raw: Optional[str]) -> None:
         """Record the pre-write on-disk content as a snapshot (issue #149 slice 1).
@@ -1371,8 +1429,29 @@ class MemoryStore:
 
     def _ranked_indices(self, entries: List[str]) -> List[int]:
         """Rank ``entries`` with the shared eviction policy; least valuable first."""
+        return [index for index, _score in self._ranked_scored(entries)]
+
+    def _ranked_scored(self, entries: List[str]) -> List[Tuple[int, float]]:
+        """``(index, score)`` pairs, least valuable first.
+
+        Two of the policy's three dimensions are inert here and the code says so
+        rather than inventing data: **access** has no read signal (the whole
+        file is injected every turn) and **recency** has no timestamp in the
+        format. Both are supplied instead from evidence the store does have,
+        via :mod:`tools.memory_usage`: an entry's real first-seen time, and how
+        many store rewrites it has survived. Entries with no usage record yet
+        fall back to the original position-as-age proxy, so a store that has
+        never recorded usage ranks exactly as it did before.
+
+        **Provenance** comes from the entry's own ``⟦src:…|trust:…⟧`` trailer.
+        A superseded entry sinks to the bottom: it is already retired.
+        """
         from agent.memory_eviction import MemoryEntry, rank_entries
 
+        from tools.memory_usage import digest as usage_digest
+        from tools.memory_usage import load_usage
+
+        usage = load_usage()
         now = time.time()
         count = len(entries)
         candidates: List[MemoryEntry] = []
@@ -1381,24 +1460,32 @@ class MemoryStore:
             text, source, trust = parse_provenance(display)
             if superseded_at is not None:
                 trust = "untrusted"
-            # Position stands in for age: index 0 is the oldest entry.
-            created = now - (count - 1 - index) * 86400.0
+            record = usage.get(usage_digest(text))
+            # Position stands in for age only when nothing better was recorded.
+            created = (
+                record["first_seen"]
+                if record and record.get("first_seen")
+                else now - (count - 1 - index) * 86400.0
+            )
+            # Laplace-smoothed: an entry with no history scores low but is not
+            # annihilated, and one survival always outranks none.
+            survivals = int(record.get("survivals", 0)) if record else 0
             candidates.append(
                 MemoryEntry(
                     id=f"{index:06d}",
                     content=text,
                     created_at=created,
                     last_access=created,
-                    access_count=0,
+                    access_count=survivals + 1,
                     source_class=source,
                     trust_tier=trust,
                 )
             )
         scored = rank_entries(candidates, now=now)
-        # Ascending value, oldest-first on ties so a flat store (no provenance
-        # anywhere) still evicts exactly as the FIFO path did.
+        # Ascending value, oldest-first on ties so a flat store (no provenance,
+        # no usage) still evicts exactly as the FIFO path did.
         ascending = sorted(scored, key=lambda pair: (pair[1], int(pair[0].id)))
-        return [int(entry.id) for entry, _score in ascending]
+        return [(int(entry.id), score) for entry, score in ascending]
 
     def _evict_to_fit(
         self,
@@ -1490,6 +1577,7 @@ class MemoryStore:
 
             mkdir_under_hermes_home(path.parent)
             self._snapshot_before_write(target, raw)
+            self._note_write_usage(target, raw, result[0])
             self._write_file(path, result[0])
             extra_fields = result[2] if len(result) > 2 else {}
             return self._success_response(target, result[1], **extra_fields)
@@ -1664,6 +1752,14 @@ class MemoryStore:
             # Reject exact duplicates (compare on the stored form, which
             # includes provenance — a re-tag of the same text is not a dup).
             if stored in entries:
+                # A duplicate add is a deliberate re-assertion of this fact —
+                # the strongest usage signal this store can observe.
+                try:
+                    from tools.memory_usage import note_reaffirmation
+
+                    note_reaffirmation(parse_provenance(stored)[0])
+                except Exception:
+                    logger.debug("Memory reaffirmation not recorded", exc_info=True)
                 return self._success_response(
                     target, "Entry already exists (no duplicate added)."
                 )
@@ -1686,6 +1782,7 @@ class MemoryStore:
                 outcome = self._evict_to_fit(target, stored, limit)
                 if outcome is not None:
                     evicted, surviving = outcome
+                    self._log_evictions(target, entries, evicted)
                     working = list(surviving)
                     working.append(stored)
                     self._set_entries(target, working)
@@ -1833,6 +1930,7 @@ class MemoryStore:
                 )
                 if outcome is not None:
                     evicted, surviving = outcome
+                    self._log_evictions(target, test_entries, evicted)
                     self._set_entries(target, surviving)
                     self.save_to_disk(target)
                     label = "least-valuable" if self.auto_evict_ranked else "oldest"

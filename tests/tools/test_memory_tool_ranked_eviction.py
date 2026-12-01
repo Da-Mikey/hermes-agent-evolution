@@ -6,19 +6,28 @@ least value behind it. ``agent.memory_eviction`` ranks recency x access x
 provenance and was built default-off with no caller; these tests pin the
 caller.
 
-What is proven here, in order:
+The policy draws on two evidence sources, and the tests exercise BOTH, because
+they are genuinely different regimes:
 
-* the pre-change behaviour is still the DEFAULT (flag off = oldest-first), so
-  the wiring cannot change anybody's store without an explicit opt-in;
-* with the flag on, a TRUSTED oldest entry survives while a NEWER, untagged
-  entry is evicted — the baseline test directly above it shows the FIFO path
+* **No usage recorded** (a store that has never run usage tracking, or a fresh
+  upgrade): age falls back to POSITION and history is neutral, so provenance is
+  the only differentiator and equal entries fall back to oldest-first.
+* **Usage recorded** (``tools.memory_usage``): an entry's real first-seen time
+  and survival count decide, which means the NEWEST entry is the weakest one —
+  it has survived no rewrites yet.
+
+What is proven, in order:
+
+* the pre-change behaviour is still the DEFAULT (flag off = oldest-first);
+* with usage evidence, a veteran outlives a newcomer even though FIFO would
+  have taken the veteran;
+* with no usage evidence, a TRUSTED oldest entry survives while a newer
+  untagged entry is evicted — the baseline test above it shows the FIFO path
   killing the trusted one, so the assertion is known to be able to fail;
 * the add path commits the SURVIVING list, not "as many entries as were
   evicted off the front" — under the ranked policy those differ, and the old
   prefix-delete would silently drop the wrong entry;
 * a superseded (already retired) entry is evicted before live ones;
-* with no provenance anywhere the ranked order collapses back to oldest-first,
-  so a flat legacy store behaves exactly as before;
 * the replace path honours the same policy and never evicts the replacement.
 
 Stored sizes (measured, not assumed): a plain 57-char entry, 57; the same text
@@ -28,11 +37,13 @@ and the extra add is what overflows.
 """
 
 import json
+from pathlib import Path
 from typing import Any, Dict
 
 import pytest
 
 from tools.memory_tool import MemoryStore
+from tools.memory_usage import USAGE_FILE
 
 
 TRUSTED = "oldest fact " + "a" * 45
@@ -61,6 +72,17 @@ def _seeded(store: MemoryStore) -> MemoryStore:
     return store
 
 
+def _forget_usage(directory: Path) -> None:
+    """Drop the usage sidecar: the store has no survival evidence to weigh.
+
+    That is the real state of a store that has never run usage tracking, and it
+    is the regime where provenance and position are all a ranking can see.
+    """
+    sidecar = Path(directory) / USAGE_FILE
+    if sidecar.exists():
+        sidecar.unlink()
+
+
 class TestRankedEvictionDefaults:
     def test_ranked_is_off_by_default(self, tmp_path, monkeypatch):
         """Opt-in contract: an untouched store keeps the pre-existing order."""
@@ -79,8 +101,9 @@ class TestRankedEvictionDefaults:
 
 
 class TestRankedEviction:
-    def test_trusted_oldest_survives_a_newer_plain_entry(self, tmp_path, monkeypatch):
+    def test_trusted_oldest_survives_without_usage_evidence(self, tmp_path, monkeypatch):
         store = _seeded(_store(tmp_path, monkeypatch, auto_evict_ranked=True))
+        _forget_usage(tmp_path)
         result = store.add("memory", ADDED)
         assert result["success"] is True
         # The older entry carrying real provenance outranks a newer untagged one.
@@ -88,13 +111,14 @@ class TestRankedEviction:
         assert "least-valuable" in json.dumps(result)
 
     def test_surviving_list_is_committed_not_a_prefix_delete(self, tmp_path, monkeypatch):
-        """The victim is in the MIDDLE: a prefix delete would drop the wrong entry.
+        """The victim can sit in the MIDDLE: a prefix delete drops the wrong entry.
 
         This is the regression the old ``del working[:len(evicted)]`` caller
         would have caused — the response would name ``PLAIN_OLD`` as evicted
         while the store silently lost ``TRUSTED``.
         """
         store = _seeded(_store(tmp_path, monkeypatch, auto_evict_ranked=True))
+        _forget_usage(tmp_path)
         result = store.add("memory", ADDED)
         assert result["evicted"] == [PLAIN_OLD]
         entries = store._entries_for("memory")
@@ -117,8 +141,8 @@ class TestRankedEviction:
         assert result["success"] is True
         assert "retired fact" in result["evicted"][0]
 
-    def test_flat_store_without_provenance_matches_fifo(self, tmp_path, monkeypatch):
-        """No provenance on disk -> the ranking collapses to oldest-first."""
+    def test_flat_store_without_provenance_or_usage_matches_fifo(self, tmp_path, monkeypatch):
+        """Neither provenance nor history -> the ranking collapses to oldest-first."""
         seed = (PLAIN_OLD, PLAIN_NEW, "third fact " + "c" * 45)
 
         monkeypatch.setattr("tools.memory_tool.get_memory_dir", lambda: tmp_path / "fifo")
@@ -137,10 +161,31 @@ class TestRankedEviction:
         ranked.load_from_disk()
         for entry in seed:
             ranked.add("memory", entry)
+        _forget_usage(tmp_path / "ranked")
         ranked_result = ranked.add("memory", ADDED)
 
         assert fifo_result["evicted"] == [PLAIN_OLD]
         assert ranked_result["evicted"] == fifo_result["evicted"]
+
+    def test_usage_history_makes_the_newcomer_the_victim(self, tmp_path, monkeypatch):
+        """With history recorded, a flat store evicts the LEAST SURVIVED entry.
+
+        Every entry is untagged here, so provenance is neutral and survival
+        count is the only differentiator: the newest entry has survived no
+        rewrite and goes first. This is deliberately NOT the FIFO answer — it
+        is the case the old implementation got wrong.
+        """
+        seed = (PLAIN_OLD, PLAIN_NEW, "third fact " + "c" * 45)
+        monkeypatch.setattr("tools.memory_tool.get_memory_dir", lambda: tmp_path / "ranked")
+        ranked = MemoryStore(
+            memory_char_limit=200, user_char_limit=200, auto_evict_ranked=True
+        )
+        ranked.load_from_disk()
+        for entry in seed:
+            ranked.add("memory", entry)
+        ranked_result = ranked.add("memory", ADDED)
+        assert ranked_result["evicted"] == [seed[-1]]
+        assert ranked_result["evicted"] != [PLAIN_OLD]
 
     def test_replace_path_never_evicts_the_replacement(self, tmp_path, monkeypatch):
         """Ranked policy applies to replace-overflow and still spares new_text."""
