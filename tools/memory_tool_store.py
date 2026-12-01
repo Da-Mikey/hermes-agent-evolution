@@ -880,6 +880,7 @@ class MemoryStore:
         allow_batch_override: bool = False,
         auto_evict_on_full: bool = True,
         auto_evict_keep_min: int = 1,
+        auto_evict_ranked: bool = False,
         memory_enabled: bool = True,
         user_profile_enabled: bool = True,
     ):
@@ -898,6 +899,12 @@ class MemoryStore:
         # entry can't wipe the whole store. See ``_evict_to_fit``.
         self.auto_evict_on_full = auto_evict_on_full
         self.auto_evict_keep_min = max(0, int(auto_evict_keep_min))
+        # Ranked victim selection: when True the eviction paths pick victims
+        # through ``agent.memory_eviction`` (recency x access x provenance)
+        # instead of taking the OLDEST entry. Default False so the store's
+        # ordering contract is byte-identical until an operator opts in (the
+        # module's own "default-off" contract, see ``_victim_order``).
+        self.auto_evict_ranked = auto_evict_ranked
         # Frozen snapshot for system prompt -- set once at load_from_disk()
         self._system_prompt_snapshot: Dict[str, str] = {"memory": "", "user": ""}
         # Optional memory-poisoning guard (issue #315). DEFAULT None: when unset,
@@ -1327,23 +1334,92 @@ class MemoryStore:
         limit = self._char_limit(target)
         return f"{self._char_count(target):,}/{limit:,}"
 
+    def _victim_order(
+        self,
+        entries: List[str],
+        exclude_stored: Optional[str] = None,
+    ) -> List[int]:
+        """Indices of ``entries`` in eviction order: least valuable first.
+
+        ``auto_evict_ranked`` off returns insertion order (index 0 = oldest),
+        which is the store's original #1283 contract.
+
+        When on, the order comes from :mod:`agent.memory_eviction` — recency x
+        access x provenance. Two of those dimensions are inert on this store,
+        and saying so is the point: the helper never fabricates the signal it
+        does not have.
+
+        * **access** — nothing records per-entry reads (the whole file is
+          injected every turn, so every entry ties), so each scores neutrally
+          and the factor multiplies nothing away.
+        * **recency** — a §-delimited file carries no per-entry timestamp, so
+          the entry's POSITION stands in for its age — the same proxy the FIFO
+          path already relied on. One day per position keeps the score monotone
+          in position while letting a trust tier move an entry about a
+          half-life step.
+        * **provenance** — read from the entry's own ``⟦src:…|trust:…⟧``
+          trailer: the one dimension carrying real evidence. A superseded entry
+          is additionally sunk to the bottom, because it is already retired.
+        """
+        if not self.auto_evict_ranked:
+            order = list(range(len(entries)))
+        else:
+            order = self._ranked_indices(entries)
+        if exclude_stored is not None:
+            order = [i for i in order if entries[i] != exclude_stored]
+        return order
+
+    def _ranked_indices(self, entries: List[str]) -> List[int]:
+        """Rank ``entries`` with the shared eviction policy; least valuable first."""
+        from agent.memory_eviction import MemoryEntry, rank_entries
+
+        now = time.time()
+        count = len(entries)
+        candidates: List[MemoryEntry] = []
+        for index, stored in enumerate(entries):
+            display, superseded_at = parse_supersession(stored)
+            text, source, trust = parse_provenance(display)
+            if superseded_at is not None:
+                trust = "untrusted"
+            # Position stands in for age: index 0 is the oldest entry.
+            created = now - (count - 1 - index) * 86400.0
+            candidates.append(
+                MemoryEntry(
+                    id=f"{index:06d}",
+                    content=text,
+                    created_at=created,
+                    last_access=created,
+                    access_count=0,
+                    source_class=source,
+                    trust_tier=trust,
+                )
+            )
+        scored = rank_entries(candidates, now=now)
+        # Ascending value, oldest-first on ties so a flat store (no provenance
+        # anywhere) still evicts exactly as the FIFO path did.
+        ascending = sorted(scored, key=lambda pair: (pair[1], int(pair[0].id)))
+        return [int(entry.id) for entry, _score in ascending]
+
     def _evict_to_fit(
         self,
         target: str,
         new_entry: str,
         limit: int,
-    ) -> Optional[List[str]]:
-        """Evict OLDEST entries until ``new_entry`` fits ``limit`` (issue #1283).
+    ) -> Optional[Tuple[List[str], List[str]]]:
+        """Evict the least valuable entries until ``new_entry`` fits ``limit``.
 
-        Returns the list of evicted DISPLAY texts (oldest-first), or ``None``
-        when the add still doesn't fit — e.g. the single new entry alone
-        exceeds the limit, or the safety floor (``auto_evict_keep_min``) was
-        reached before it fit. The caller must treat ``None`` as "give up and
-        return the consolidation-failure response" so behaviour degrades
-        gracefully to the pre-#1283 path.
+        Returns ``(evicted_display_texts, surviving_entries)`` in eviction
+        order, or ``None`` when the add still doesn't fit — e.g. the single new
+        entry alone exceeds the limit, or the safety floor
+        (``auto_evict_keep_min``) was reached before it fit. The caller must
+        treat ``None`` as "give up and return the consolidation-failure
+        response" so behaviour degrades gracefully to the pre-#1283 path.
 
-        Entries are stored in insertion order (a §-delimited file is
-        append-mostly), so index 0 is the oldest — that is what we evict.
+        Survivors come back explicitly rather than being inferred from the
+        victim count: the ranked policy can evict a middle entry, so a caller
+        that dropped ``len(evicted)`` entries off the front would delete the
+        wrong ones.
+
         We never evict below ``auto_evict_keep_min`` entries. Only the
         ``memory`` target is eligible; ``user`` profile facts are scarce and
         high-value, so they keep the manual-consolidation path.
@@ -1352,18 +1428,25 @@ class MemoryStore:
             return None
 
         entries = self._entries_for(target)
-        # Working copy we mutate locally; only commit back if it fits.
-        working = list(entries)
+        order = self._victim_order(entries)
+        remaining = list(entries)
         evicted: List[str] = []
+        cursor = 0
 
         while True:
-            candidate = working + [new_entry]
-            if len(ENTRY_DELIMITER.join(candidate)) <= limit:
-                return evicted
+            if len(ENTRY_DELIMITER.join(remaining + [new_entry])) <= limit:
+                return evicted, remaining
             # Can't evict further without breaching the safety floor.
-            if len(working) <= self.auto_evict_keep_min:
+            if len(remaining) <= self.auto_evict_keep_min:
                 return None
-            evicted.append(parse_provenance(working.pop(0))[0])
+            while cursor < len(order) and entries[order[cursor]] not in remaining:
+                cursor += 1
+            if cursor >= len(order):
+                return None
+            victim = entries[order[cursor]]
+            remaining.remove(victim)
+            evicted.append(parse_provenance(victim)[0])
+            cursor += 1
 
     def _batch_failure(self, target: str, message: str) -> Dict[str, Any]:
         """Batch-abort failure WITHOUT ``current_entries``: the store did not change and the
@@ -1418,20 +1501,20 @@ class MemoryStore:
         new_text: str,
         limit: int,
     ) -> Optional[Tuple[List[str], List[str]]]:
-        """Evict OLDEST entries (never ``new_text``) until the list fits ``limit``.
+        """Evict the least valuable OTHER entries until the list fits ``limit``.
 
         Issue #129 — the replace-path twin of ``_evict_to_fit`` (#1283): the
         add path auto-evicts on overflow but replace still hard-rejected, so
         nightly consolidation (dreaming) writes at cap died with
         'Replacement would put memory at N/M chars'. The caller passes the
         working list ALREADY containing the replacement at its target index;
-        this evicts the oldest OTHER entries (matched by stored text so the
-        replacement itself is never a victim) until the list fits.
+        this evicts by the same policy as the add path, never the replacement
+        itself.
 
-        Returns ``(evicted_display_texts, surviving_entries)`` — oldest-first
-        texts plus the exact surviving list — or ``None`` when it still
-        doesn't fit (the replacement alone exceeds the limit, or the safety
-        floor ``auto_evict_keep_min`` was reached). Callers must treat
+        Returns ``(evicted_display_texts, surviving_entries)`` — texts in
+        eviction order plus the exact surviving list — or ``None`` when it
+        still doesn't fit (the replacement alone exceeds the limit, or the
+        safety floor ``auto_evict_keep_min`` was reached). Callers must treat
         ``None`` as "give up and return the consolidation-failure response",
         exactly like the add path. Only the ``memory`` target is eligible;
         ``user`` facts are scarce/high-value and keep the manual path.
@@ -1440,7 +1523,9 @@ class MemoryStore:
             return None
 
         working = list(entries)
+        order = self._victim_order(entries, exclude_stored=new_text)
         evicted: List[str] = []
+        cursor = 0
 
         while True:
             if len(ENTRY_DELIMITER.join(working)) <= limit:
@@ -1448,14 +1533,14 @@ class MemoryStore:
             # Can't evict further without breaching the safety floor.
             if len(working) <= self.auto_evict_keep_min:
                 return None
-            # Oldest entry that is not the replacement itself.
-            victim = next(
-                (i for i, e in enumerate(working) if e != new_text),
-                None,
-            )
-            if victim is None:
+            while cursor < len(order) and entries[order[cursor]] not in working:
+                cursor += 1
+            if cursor >= len(order):
                 return None
-            evicted.append(parse_provenance(working.pop(victim))[0])
+            victim = entries[order[cursor]]
+            working.remove(victim)
+            evicted.append(parse_provenance(victim)[0])
+            cursor += 1
 
     def _char_limit(self, target: str, dynamic_limit: Optional[int] = None) -> int:
         """Return the effective char limit for ``target``.
@@ -1589,30 +1674,34 @@ class MemoryStore:
 
             if new_total > limit:
                 # Auto-eviction (issue #1283): try to make room by evicting
-                # the OLDEST entries instead of hard-rejecting and forcing a
-                # multi-call read/evict/rewrite spiral. ``_evict_to_fit``
-                # returns the evicted display texts (oldest-first) on success
-                # or None when the add still can't fit (giant entry, or the
-                # safety floor was reached) — in which case we fall through to
-                # the existing consolidation-failure response below.
-                evicted = self._evict_to_fit(target, stored, limit)
-                if evicted is not None:
-                    working = self._entries_for(target)
-                    # Drop as many oldest entries as were evicted, then append.
-                    del working[: len(evicted)]
+                # the least valuable entries instead of hard-rejecting and
+                # forcing a multi-call read/evict/rewrite spiral.
+                # ``_evict_to_fit`` returns ``(evicted_texts, survivors)`` on
+                # success or None when the add still can't fit (giant entry,
+                # or the safety floor was reached) — in which case we fall
+                # through to the existing consolidation-failure response.
+                # Survivors are taken as given: the ranked policy may evict a
+                # middle entry, so dropping ``len(evicted)`` entries off the
+                # front would delete the wrong ones.
+                outcome = self._evict_to_fit(target, stored, limit)
+                if outcome is not None:
+                    evicted, surviving = outcome
+                    working = list(surviving)
                     working.append(stored)
                     self._set_entries(target, working)
                     self.save_to_disk(target)
+                    label = "least-valuable" if self.auto_evict_ranked else "oldest"
                     logger.info(
-                        "memory auto-evicted %d oldest entr%s to fit a new add "
+                        "memory auto-evicted %d %s entr%s to fit a new add "
                         "(target=%s)",
                         len(evicted),
+                        label,
                         "y" if len(evicted) == 1 else "ies",
                         target,
                     )
                     resp = self._success_response(
                         target,
-                        f"Entry added; auto-evicted {len(evicted)} oldest "
+                        f"Entry added; auto-evicted {len(evicted)} {label} "
                         f"entr{'y' if len(evicted) == 1 else 'ies'} to make room.",
                     )
                     # Surface exactly what was dropped — never silent.
@@ -1746,15 +1835,17 @@ class MemoryStore:
                     evicted, surviving = outcome
                     self._set_entries(target, surviving)
                     self.save_to_disk(target)
+                    label = "least-valuable" if self.auto_evict_ranked else "oldest"
                     logger.info(
-                        "memory replace overflow: evicted %d old entr%s to fit",
+                        "memory replace overflow: evicted %d %s entr%s to fit",
                         len(evicted),
+                        label,
                         "y" if len(evicted) == 1 else "ies",
                     )
                     resp = self._success_response(
                         target,
-                        "Entry replaced (evicted %d oldest entr%s to make room)."
-                        % (len(evicted), "y" if len(evicted) == 1 else "ies"),
+                        "Entry replaced (evicted %d %s entr%s to make room)."
+                        % (len(evicted), label, "y" if len(evicted) == 1 else "ies"),
                         replaced_entry=overwritten,
                     )
                     if redacted:
