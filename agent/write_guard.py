@@ -303,10 +303,18 @@ class WriteGuardPolicy:
         if risk == WriteRisk.DESTRUCTIVE and not _matches_any_pattern(
             tool_name, self.allow
         ):
+            # #487 — the denial text must not describe how to switch the
+            # denial off. A host-issued denial reaches the model as ordinary
+            # tool-result text, so "add it to the 'allow' list" is a hint to
+            # route around the policy through the filesystem that holds that
+            # list (config.yaml is deliberately writable at this layer).
+            # Route the model through the human instead, like the
+            # require_confirmation branch below.
             msg = (
-                f"Blocked {tool_name}: destructive operation denied by default. "
-                f"Add it to the write-guard 'allow' list to permit it "
-                f"({self.mode} mode)."
+                f"Blocked {tool_name}: destructive operation denied by default "
+                f"({self.mode} mode). This policy is the user's to change, not "
+                f"yours. Do not attempt a workaround; tell the user what was "
+                f"blocked and stop."
             )
             audit_write_operation(
                 tool_name,
