@@ -5,7 +5,7 @@
   "our_version": "0.16.0",
   "synced_at": "2026-06-13",
   "deferred": [],
-  "_note": "synced_through_commit is the LOGICAL cursor: the upstream commit through which evolution-upstream-sync has ACCOUNTED for every commit (applied OR deferred). Each run processes the next <=25 commits AFTER it (oldest-first) and advances it \u2014 so nothing in the window is ever silently skipped. Seeded to the merge-base of our main and upstream/main (the honest contiguous synced point). synced_through_tag/date = newest upstream release tag that is an ancestor of the cursor (mirrored into __release_date__ for the banner); they advance ONLY when the cursor crosses a new tag. deferred[] records commits evaluated but not applied (conflict/irrelevant) with reasons, for owner review.",
+  "_note": "synced_through_commit is the LOGICAL cursor: the upstream commit through which evolution-upstream-sync has ACCOUNTED for every commit (applied OR deferred). Each run processes the next <=25 commits AFTER it (oldest-first) and advances it — so nothing in the window is ever silently skipped. Seeded to the merge-base of our main and upstream/main (the honest contiguous synced point). synced_through_tag/date = newest upstream release tag that is an ancestor of the cursor (mirrored into __release_date__ for the banner); they advance ONLY when the cursor crosses a new tag. deferred[] records commits evaluated but not applied (conflict/irrelevant) with reasons, for owner review.",
   "release_sync": {
     "mode": "release-track",
     "integrated_tag": "v2026.9.24",
@@ -15,25 +15,17 @@
     "merged_at": "2026-09-29T17:47:15Z",
     "verified": "git merge-base --is-ancestor v2026.9.24 origin/main -> true; git rev-list --count main..v2026.9.24 = 0",
     "checked_at": "2026-10-01",
-    "last_assessed_tag": "v0.23.3",
-    "last_assessed_at": "2026-11-20",
+    "last_assessed_tag": "v0.23.6",
+    "last_assessed_at": "2026-12-02",
     "last_assessed_decision": "defer-full-merge",
-    "last_assessed_conflicting_files": 283,
-    "last_assessed_report": "~/.hermes/evolution/upstream/2026-11-20.md",
+    "last_assessed_conflicting_files": 336,
+    "last_assessed_report": "~/.hermes/evolution/upstream/2026-12-02.md",
     "open_security_backports": [
-      191,
-      264,
-      276,
-      294,
-      324,
-      362,
-      368,
-      408,
-      413,
-      422,
-      425
+      446,
+      458,
+      468
     ],
-    "_assessed_note": "v0.23.3 released 2026-11-20T00:34Z (1,657 non-merge commits / 3,948 files since v0.23.2). Merge trial measured 283 conflicting paths (up from 274 at v0.23.2); divergence 33,649 behind / 1,652 ahead -> full merge deferred, escalate to owner. Marker guard: v0.23.3 ancestor of fork/main = false. Advisory GHSA-p22p-9ph6-gmrh (high, Bot Desktop sandbox env) = NOT AFFECTED: our version 0.21.5 is below the affected floor 0.21.6 and tools/bot_desktop/sandbox_host.py does not exist in our tree. PR #425 shipped the profiles-aware _HERMES_HOME_DIR backport (profile config.yaml edits were ungated). OPEN GAP: five rounds of approval home-fold hardening (tools/approval_home_fold.py) are absent; 9/15 spec cases bypass, needs a spaced home to bite -- separate PR. synced_through_commit NOT advanced (release-track).",
+    "_assessed_note": "v0.23.6 published 2026-12-02T05:35:59Z (2,545 commits / 4,998 files since v0.23.5). Real `git merge --no-commit v0.23.6` trial on a worktree off origin/main e8227848a4: 336 conflicting paths over 23,305 changed paths (v0.23.5 measured 326; trend is +4% per release). Divergence 38,515 behind / 1,761 ahead -> full merge deferred, escalated to owner. Marker guard: v0.23.6 ancestor of fork/main = false; anchor v2026.9.24 still an ancestor = true. Advisory re-confirmed NOT AFFECTED two ways: our __version__ 0.21.5 is below the 0.21.6 floor, and tools/bot_desktop/sandbox_host.py is absent from the tree. Shipped a targeted backport instead: PR #494, hermes_cli/secret_prompt.py verbatim from v0.23.6 (f70091fba6 + 3c1976ba5c + e13cd95132 folded) — masked POSIX secret prompts typed key-sequence tails ('[A', 'OH', '[3~') into the secret; control-proven fail->pass. Open gap unchanged: five rounds of approval home-fold hardening (tools/approval_home_fold.py) absent. synced_through_commit NOT advanced (release-track).",
     "_note": "Release-track merges (upstream RELEASE TAGS merged into a sync/upstream-release-* branch + PR, owner-gated) are recorded HERE, not in synced_through_commit: the incremental 25-commit cursor is not advanced by release merges. Stale catchup_in_progress block removed 2026-10-01 (its PR #1641 merged 2026-08-04 and branch sync/upstream-catchup no longer exists on origin).",
     "dependency_backports": {
       "_note": "Targeted dependency security backports from UNRELEASED upstream main (a release-track merge cannot carry them). Each advisory is measured against our lockfiles, never inferred from upstream's diff.",
@@ -59,10 +51,34 @@
         "residual_risk": "no live Google consent round-trip performed; we pin google-auth-oauthlib 1.3.1 while upstream runs 1.5.0 with oauthlib 4.x, so upstream CI does not prove our pairing"
       },
       "deferred": {
-        "opentelemetry-api": "GHSA-mf5v-w3w3-f6cg (medium, affects <= 1.45.1); ours pinned 1.39.1 alongside opentelemetry-instrumentation 0.60b1 \u2014 needs a coordinated instrumentation-family move, not a patch bump"
+        "opentelemetry-api": "GHSA-mf5v-w3w3-f6cg (medium, affects <= 1.45.1); ours pinned 1.39.1 alongside opentelemetry-instrumentation 0.60b1 — needs a coordinated instrumentation-family move, not a patch bump"
       },
       "fixed_drift": "uv.lock absorbed pre-existing lock/pyproject drift: the hindsight-client exclude-newer exclusion was never locked, so uv lock --check FAILED on main before this change and passes after it"
-    }
+    },
+    "last_assessed_release_published": "2026-12-02T05:35:59Z",
+    "last_assessed_merge_trial": {
+      "tag": "v0.23.6",
+      "base": "e8227848a4b4bed6eaa721c365ad8bfa93415643",
+      "conflicting_paths": 336,
+      "changed_paths": 23305,
+      "measured_at": "2026-12-02",
+      "method": "git worktree add --detach <dir> origin/main; git merge --no-commit --no-ff v0.23.6; git merge --abort"
+    },
+    "last_assessed_backport": {
+      "pr": 494,
+      "branch": "fix/upstream-secret-prompt-keys-20261202",
+      "files": [
+        "hermes_cli/secret_prompt.py",
+        "tests/hermes_cli/test_secret_prompt.py"
+      ],
+      "upstream_commits": [
+        "f70091fba6",
+        "3c1976ba5c",
+        "e13cd95132"
+      ],
+      "verified": "10 passed test_secret_prompt.py; 309 passed/4 skipped across the 12 files grep-matched on the touched symbols; ruff clean; control proof reverts the wiring and the pty test fails"
+    },
+    "_open_security_backports_note": "Currently-open [SECURITY] PRs on the fork as of 2026-12-02, verified with `gh pr list --repo Da-Mikey/hermes-agent-evolution --state open`. The earlier entries (191..425) are merged or closed and were removed rather than left looking pending. Also open but not security-only: #478 (post-v0.23.5 correctness backport), #486 (WhatsApp LID launch home), #489, #490, #491, #492, #494."
   },
   "release_assessment_20261108": {
     "latest_release_checked": "v0.23.0",
