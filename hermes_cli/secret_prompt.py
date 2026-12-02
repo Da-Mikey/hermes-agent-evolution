@@ -39,6 +39,14 @@ def _collect_masked_input(
             # Terminals send escape-prefixed navigation/delete sequences; they must not become
             # secret text.
             continue
+        if ch < " ":
+            # A control key we do not handle must never become secret text. Ctrl-U (kill line),
+            # Ctrl-A (home), Ctrl-W (kill word), Ctrl-L (clear) and TAB arrive here as bare C0
+            # bytes; stored verbatim they corrupt the credential behind a mask that still renders
+            # one bullet per stored character, so the mistake is invisible until authentication
+            # fails in some later command. ("\x00"-"\x1f"; Enter, Ctrl-C, EOF, backspace and ESC are
+            # claimed by the branches above.)
+            continue
         value.append(ch)
         if mask:
             write(mask)
