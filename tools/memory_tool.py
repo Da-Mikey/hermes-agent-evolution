@@ -76,6 +76,7 @@ def load_on_disk_store() -> "MemoryStore":
     memory_enabled = True
     user_profile_enabled = True
     allow_batch_override = False
+    auto_evict_ranked = False
     try:
         from hermes_cli.config import load_config
         config = load_config() or {}
@@ -84,12 +85,14 @@ def load_on_disk_store() -> "MemoryStore":
         memory_char_limit = int(mem_cfg.get("memory_char_limit", memory_char_limit))
         user_char_limit = int(mem_cfg.get("user_char_limit", user_char_limit))
         allow_batch_override = bool(mem_cfg.get("allow_batch_memory_char_limit_override", False))
+        auto_evict_ranked = bool(mem_cfg.get("auto_evict_ranked", False))
     except Exception:
         pass
     store = MemoryStore(
         memory_char_limit=memory_char_limit,
         user_char_limit=user_char_limit,
         allow_batch_override=allow_batch_override,
+        auto_evict_ranked=auto_evict_ranked,
         memory_enabled=memory_enabled,
         user_profile_enabled=user_profile_enabled,
     )
@@ -600,8 +603,12 @@ MEMORY_SCHEMA = {
         "detail, or you learn a stable fact about their environment, conventions, or workflow. "
         "Priority: user preferences & corrections > environment facts > procedures. The best "
         "memory stops the user repeating themselves.\n\n"
-        "IF FULL: an add is auto-accepted by evicting the OLDEST entry to make room "
+        "IF FULL: an add is auto-accepted by evicting to make room "
         "(the evicted text is listed under `evicted` in the response, so nothing is lost silently). "
+        "The store evicts the LEAST VALUABLE entry, not simply the oldest: a superseded entry goes "
+        "first, an entry tagged with provenance outranks an untagged one, and only among equals does "
+        "the oldest lose. So tag what must survive — an untagged entry is the first candidate for the "
+        "door. "
         "Only if the new entry alone exceeds the whole budget, or the safety floor is reached, is the add rejected with the current entries shown — then reissue as ONE batch that removes or shortens enough stale entries and adds the new one together. Or call action='compact' first to shorten entries so the batch fits.\n\n"
         "TARGETS: 'user' = who the user is (name, role, preferences, style). 'memory' = your "
         "notes (environment, conventions, tool quirks, lessons).\n\n"

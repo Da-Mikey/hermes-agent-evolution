@@ -53,21 +53,36 @@ DEFAULT_WEIGHTS: Dict[str, float] = {
     "provenance": 0.2,
 }
 
-# Trust-tier weights for the provenance factor (#316 tags). Unknown tiers
-# land at 0.5 — treated as "no evidence", not "hostile".
+# Trust-tier weights for the provenance factor (#316 tags).
+#
+# The vocabulary MUST cover the store's own tiers
+# (``memory_tool_store.TRUST_TIERS`` = unknown/untrusted/low/medium/trusted),
+# not an abstract high/medium/low scale: keyed only on "high", a ``trusted``
+# entry scored the same 0.5 as an untagged one and ``untrusted`` scored 0.5 as
+# well, so the one dimension that carries real evidence was inert at BOTH ends
+# of its scale. ``high`` is kept as an alias — the module's original name.
+# Unknown tiers land at 0.5 — treated as "no evidence", not "hostile".
 TRUST_TIER_WEIGHTS: Dict[str, float] = {
-    "high": 1.0,
+    "high": 1.0,  # alias of "trusted" (pre-#316 vocabulary)
+    "trusted": 1.0,
     "medium": 0.6,
+    "unknown": 0.5,
     "low": 0.3,
+    "untrusted": 0.1,
 }
 UNKNOWN_TRUST_TIER_WEIGHT: float = 0.5
 
-# Optional per-source multipliers on top of the trust tier. Unknown sources
-# are neutral (1.0) — the module never guesses a source's trustworthiness.
+# Optional per-source multipliers on top of the trust tier, keyed on the
+# store's own classes (``memory_tool_store.SOURCE_CLASSES``) with the original
+# short names kept as aliases. Unknown sources are neutral (1.0) — the module
+# never guesses a source's trustworthiness.
 SOURCE_BOOSTS: Dict[str, float] = {
     "human": 1.1,
     "user": 1.1,
+    "user_input": 1.1,
+    "external_tool": 1.0,
     "agent": 0.9,
+    "agent_authored": 0.9,
     "system": 0.9,
 }
 UNKNOWN_SOURCE_BOOST: float = 1.0

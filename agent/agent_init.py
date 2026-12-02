@@ -1426,6 +1426,7 @@ def _init_memory(agent, _agent_cfg, skip_memory, platform, memory_manager=None):
                     guard=_mem_guard,
                     auto_evict_on_full=mem_config.get("auto_evict_on_full", True),
                     auto_evict_keep_min=mem_config.get("auto_evict_keep_min", 1),
+                    auto_evict_ranked=mem_config.get("auto_evict_ranked", False),
                 )
                 agent._memory_store.load_from_disk()
 
