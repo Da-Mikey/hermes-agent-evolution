@@ -292,3 +292,58 @@ class TestSemanticNudgeOrdering:
 
         assert detect_test_iteration_loop(self._varying_test_loop(2)) is None
         assert detect_test_iteration_loop(self._varying_test_loop(3)) is not None
+
+    @staticmethod
+    def _test_loop_with_results(results: list[str]) -> list[dict]:
+        """One distinct test command per entry, each with the result GIVEN.
+
+        The edits between runs matter: back-to-back `terminal` calls trip the
+        consecutive-failure branch higher up the ladder, which is correct
+        behaviour but means the semantic fallback is never reached.
+        """
+        msgs: list[dict] = []
+        for i, result in enumerate(results):
+            msgs.append(_make_tool_call("patch", f'{{"path": "f{i}.py"}}', f"p{i}"))
+            msgs.append(_make_tool_result(f"p{i}", "ok"))
+            msgs.append(
+                _make_tool_call("terminal", f'{{"command": "pytest tests/t{i}.py"}}', f"t{i}")
+            )
+            msgs.append(_make_tool_result(f"t{i}", result))
+        return msgs
+
+    def test_test_iteration_quiet_once_the_latest_run_is_green(self):
+        """A repaired failure is not a loop (issue 4f5ef4d2ad).
+
+        Two failing runs then a green one is the ordinary fix-then-verify
+        shape. The old `any(failed)` predicate nudged it anyway — and kept
+        nudging for every later iteration, because a count is not a state
+        check. Measured live 2026-12-03: five consecutive nudges on a run
+        whose last results were 263 passed then 564 passed.
+        """
+        from agent.loop_guard import detect_test_iteration_loop
+
+        msgs = self._test_loop_with_results(
+            ["1 failed in 0.2s", "2 failed in 0.3s", "263 passed in 4.1s"]
+        )
+        assert detect_test_iteration_loop(msgs) is None
+
+    def test_test_iteration_all_green_is_quiet(self):
+        """Three green runs are a full-suite habit, never a nudge."""
+        from agent.loop_guard import detect_test_iteration_loop
+
+        msgs = self._test_loop_with_results(
+            ["263 passed in 4.1s", "263 passed in 4.0s", "564 passed in 6.2s"]
+        )
+        assert detect_test_iteration_loop(msgs) is None
+
+    def test_test_iteration_still_fires_when_the_latest_run_fails(self):
+        """Green earlier, red NOW is a live loop, so the nudge must fire."""
+        from agent.loop_guard import detect_test_iteration_loop
+
+        msgs = self._test_loop_with_results(
+            ["263 passed in 4.1s", "1 failed in 0.2s", "2 failed in 0.3s"]
+        )
+        nudge = detect_test_iteration_loop(msgs)
+        assert nudge is not None
+        assert "SEMANTIC TEST LOOP" in nudge
+        assert "most recent run is still failing" in nudge
