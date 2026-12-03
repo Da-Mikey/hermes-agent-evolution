@@ -197,7 +197,15 @@ def check_flip_gate(
     ``override_reason`` — when a non-empty string is supplied, a block verdict
     is downgraded to a warning and the reason is recorded in the violation
     list (prefixed ``FLIP_GATE_OVERRIDE:``) so the override is auditable. An
-    empty/None override does nothing — the block stands.
+    empty/None override does nothing — the block stands. Deliberately not
+    applied to ``NO_DATA``: an override cannot supply the missing measurement.
+
+    Fail-closed on a vacuous table (#508): the probe files can load and still
+    contain nothing comparable — both are ``{}``, every id is missing from one
+    run, or every id is inconclusive. ``flip_verdict`` then returns
+    ``NO_DATA`` and this gate emits ``FLIP_GATE_NO_DATA`` instead of letting
+    "0 regressions" out of 0 samples pass as a verified-clean comparison.
+    Mirrors ``FLOOR_GATE_NO_PR_METRICS`` in :func:`check_floor_gate`.
     """
     if before is None and after is None:
         return []  # no probe set → opt-out, merge as before
@@ -205,6 +213,7 @@ def check_flip_gate(
     try:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from evolution_flip_gate import (  # noqa: E402
+            NO_DATA,
             compare_runs,
             flip_verdict,
             format_table,
@@ -223,6 +232,13 @@ def check_flip_gate(
     if max_regressions is not None:
         kwargs["max_regressions"] = max_regressions
     verdict = flip_verdict(table, **kwargs)
+
+    if verdict.verdict == NO_DATA:
+        # Named separately from FLIP_GATE_BLOCK so an operator reading the
+        # comment can tell "measured nothing" apart from "measured a
+        # regression" (#508). format_table still names the missing and
+        # inconclusive ids, which is what tells them WHY nothing was scored.
+        return [f"FLIP_GATE_NO_DATA: {verdict.reason}\n{format_table(table, verdict)}"]
 
     if not verdict.blocked:
         return []
@@ -434,9 +450,12 @@ def check_merge_policy_with_quality(
         fg_before = flip_gate_results.get("before")
         fg_after = flip_gate_results.get("after")
         if fg_before is None and fg_after is None:
-            # Caller opted in (provided flip_gate_results) but both sides are
-            # missing — either a load failure or an empty probe set. Fail
+            # Caller opted in (provided flip_gate_results) but neither side
+            # loaded — a load failure, so there is nothing to compare. Fail
             # CLOSED: cannot verify regressions → block the unattended merge.
+            # A file that loads as {} is NOT this case: it falls through to
+            # check_flip_gate, which names it FLIP_GATE_NO_DATA when the
+            # comparison scores no probes (#508).
             violations.append(
                 "FLIP_GATE_NO_DATA: flip-gate was requested but no before/after "
                 "probe results were provided — cannot verify per-example "
