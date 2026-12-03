@@ -254,9 +254,13 @@ def test_cron_does_not_hard_stop_distinct_successful_terminal_burst():
     """Regression: the evolution-implementation job was hard-stopped and marked
     failed on essentially every run because its PR-finalization burst of
     DISTINCT successful `terminal` calls tripped the advisory-nudge counter.
-    The nudges still fire (proving the counter reached the hard-stop
-    threshold), but the second gate (run_warrants_cron_hard_stop) recognizes
-    real progress and refuses to kill the run."""
+
+    #485bac changed the shape of the defence. The advisory branch is now gated
+    on evidence of being stuck, so the burst takes ONE escalated progress check
+    at the eighth call instead of an advisory every three calls — the counter
+    never reaches the hard-stop threshold on productive work, and the second
+    gate (run_warrants_cron_hard_stop, covered directly in
+    test_loop_guard.py::TestRunWarrantsCronHardStop) is never reached here."""
     agent = _make_agent("terminal", max_iterations=25, platform="cron")
     agent.client.chat.completions.create.side_effect = _distinct_terminal_run(18)
 
@@ -268,13 +272,16 @@ def test_cron_does_not_hard_stop_distinct_successful_terminal_burst():
     ):
         result = agent.run_conversation("finalize and open the PR")
 
-    # The advisory counter DID reach the hard-stop threshold (>=2 nudges) ...
     nudge_msgs = [
         m for m in result["messages"]
         if m.get("role") == "user" and "[loop-guard]" in str(m.get("content", ""))
     ]
-    assert len(nudge_msgs) >= CRON_LOOP_GUARD_HARD_STOP_THRESHOLD
-    # ... but the run was NOT hard-stopped — distinct successful work is progress.
+    # The guard still SPEAKS: one escalated progress check at the eighth call.
+    assert len(nudge_msgs) == 1
+    assert "ESCALATED INTERRUPT" in nudge_msgs[0]["content"]
+    # And a productive burst can no longer drive the advisory counter to the
+    # unattended hard-stop threshold at all.
+    assert len(nudge_msgs) < CRON_LOOP_GUARD_HARD_STOP_THRESHOLD
     assert result.get("failed") is not True
     assert result["turn_exit_reason"] != "loop_guard_cron_hard_stop"
 

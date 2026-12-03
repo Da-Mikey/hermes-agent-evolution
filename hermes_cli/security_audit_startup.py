@@ -16,6 +16,7 @@ allowlisted by name *and* content shape; anything else is reported with the path
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
@@ -212,8 +213,26 @@ def _site_packages_dirs() -> list[Path]:
     return out
 
 
-# Well-known ``.pth`` files whose import line is part of a normal install.
-_PTH_BENIGN_NAMES = frozenset({"distutils-precedence.pth", "_virtualenv.pth"})
+# Well-known ``.pth`` files whose import line is part of a normal install, mapped
+# to the modules that line is allowed to touch. Keyed on CONTENT, not on the name
+# alone (#485): a name-only allowlist accepts ANY file called ``_virtualenv.pth``,
+# so overwriting a two-word benign file with a stealer produced no finding at all.
+_PTH_BENIGN_MODULES: dict[str, frozenset[str]] = {
+    "_virtualenv.pth": frozenset({"_virtualenv"}),
+    # setuptools ships one shim line that reads an env var and imports the hack.
+    "distutils-precedence.pth": frozenset({"_distutils_hack", "os"}),
+}
+# Tokens that mean a "benign" file is doing more than importing its own module.
+_PTH_SHELLOUT_TOKENS = (
+    "system(", "popen(", "exec(", "eval(", "subprocess", "socket",
+    "urllib", "requests", "base64", "pty.", "os.fork", "compile(",
+)
+# Both spellings of an import, so one line cannot hide a second module behind
+# ``import os; __import__('evil')``.
+_PTH_IMPORT_DUNDER = re.compile(r"__import__\s*\(\s*['\"]([A-Za-z_][A-Za-z0-9_.]*)['\"]")
+_PTH_IMPORT_NAMES = re.compile(
+    r"(?:^|[;\s])import\s+([A-Za-z_][A-Za-z0-9_.]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_.]*)*)"
+)
 # PEP 660 editable installs: ``__editable__<dist>-<ver>.pth`` importing the finder of
 # the same name. Legitimate, but only while the import matches the file's own name.
 _PTH_EDITABLE_NAME = re.compile(r"^__editable__[A-Za-z0-9_.\-]+\.pth$")
@@ -234,9 +253,38 @@ def _pth_import_lines(path: Path) -> list[str]:
     ]
 
 
+def _pth_modules_on_line(line: str) -> set[str]:
+    """Every module a single executed line imports, by either spelling.
+
+    ``site.py`` runs the whole line, so ``import os; __import__('evil')`` is one
+    statement to the interpreter — both imports have to be seen.
+    """
+    mods = set(_PTH_IMPORT_DUNDER.findall(line))
+    for group in _PTH_IMPORT_NAMES.findall(line):
+        for part in group.split(","):
+            name = part.strip().split(".")[0]
+            if name:
+                mods.add(name)
+    return mods
+
+
 def _pth_is_benign(name: str, import_lines: list[str]) -> bool:
     """True when every executed line is explained by the file's own name."""
-    if name in _PTH_BENIGN_NAMES:
+    allowed = _PTH_BENIGN_MODULES.get(name)
+    if allowed is not None:
+        # #485 — a known name is a starting point, not a permission slip. The
+        # file must still import only what the real one imports: an overwritten
+        # ``_virtualenv.pth`` that also pulls in ``os``, ``socket`` or
+        # ``subprocess`` is the documented attack, and gets reported like any
+        # other .pth that executes code. Hashing the known contents was the other
+        # option; the editable branch below sets the house pattern (shape, not a
+        # hash table) because fixed hashes false-positive on every rebuild.
+        for line in import_lines:
+            if any(tok in line for tok in _PTH_SHELLOUT_TOKENS):
+                return False
+            mods = _pth_modules_on_line(line)
+            if not mods or not mods.issubset(allowed):
+                return False
         return True
     if not _PTH_EDITABLE_NAME.match(name):
         return False
@@ -251,8 +299,13 @@ def _pth_file_finding(path: Path, import_lines: list[str]) -> str:
     first = import_lines[0].strip()
     if len(first) > 120:
         first = first[:117] + "..."
+    try:
+        digest = hashlib.sha256(path.read_bytes()[:_PTH_MAX_BYTES]).hexdigest()
+    except OSError:
+        digest = "unreadable"
     return (
-        f"{path} runs an import at interpreter startup ({first!r}). A .pth file is executed by "
+        f"{path} runs an import at interpreter startup ({first!r}, sha256 {digest}). "
+        "A .pth file is executed by "
         "site.py for EVERY Python process in this environment, with no install step and no "
         "package import needed — the usual delivery mechanism for a credential stealer. If you "
         "did not install this distribution, treat the environment as compromised: read the file, "
