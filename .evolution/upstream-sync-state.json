@@ -78,7 +78,47 @@
       ],
       "verified": "10 passed test_secret_prompt.py; 309 passed/4 skipped across the 12 files grep-matched on the touched symbols; ruff clean; control proof reverts the wiring and the pty test fails"
     },
-    "_open_security_backports_note": "Currently-open [SECURITY] PRs on the fork as of 2026-12-02, verified with `gh pr list --repo Da-Mikey/hermes-agent-evolution --state open`. The earlier entries (191..425) are merged or closed and were removed rather than left looking pending. Also open but not security-only: #478 (post-v0.23.5 correctness backport), #486 (WhatsApp LID launch home), #489, #490, #491, #492, #494."
+    "_open_security_backports_note": "Currently-open [SECURITY] PRs on the fork as of 2026-12-02, verified with `gh pr list --repo Da-Mikey/hermes-agent-evolution --state open`. The earlier entries (191..425) are merged or closed and were removed rather than left looking pending. Also open but not security-only: #478 (post-v0.23.5 correctness backport), #486 (WhatsApp LID launch home), #489, #490, #491, #492, #494.",
+    "advisories": [
+      {
+        "ghsa": "GHSA-8hwc-9vw4-p6q9",
+        "cve": null,
+        "severity": "high",
+        "cvss": 7.2,
+        "published": "2026-12-02T18:30:16Z",
+        "summary": "Messaging gateway: any allowed chat user could run host shell commands through /goal gate add",
+        "affected_range": ">= 0.20.1, < 0.21.1 (releases v2026.8.13 .. v2026.8.31); fixed in 0.21.1 (v2026.9.7)",
+        "verdict": "not-affected",
+        "verified_at": "2026-12-03",
+        "verified_against": "live code, not the version banner (our fork is not upstream 0.21.5 code)",
+        "evidence": [
+          "gateway/slash_commands_goals.py:45 defines authorize_gate(), injected into dispatch_goal_command; refuses when _resume_caller_is_admin() is false, incl. when no admin list is configured",
+          "hermes_cli/goal_command.py:114 -- gate-add only proceeds when authorize_gate() returns None",
+          "tests/gateway/test_goal_gate_access.py (the upstream spec for this fix) present and 5 passed",
+          "inherited from base v2026.9.24, which is after the v2026.9.7 fix"
+        ],
+        "control": "drove hermes_cli.goal_command.dispatch_goal_command with authorize_gate=lambda: None (pre-fix gateway behaviour): add_gate WAS called with 'touch /tmp/host-in-the-shell' -> the green test provably depends on the guard, so the instrument can fail",
+        "residual_risk": "hermes_cli/goals.py:382 still runs gate commands with subprocess.run(shell=True) in the gateway process -- intended for a configured admin, which is the only remaining way to store a gate",
+        "operational_note": "no allow_admin_from / group_allow_admin_from exists in ~/.hermes/config.yaml, so /goal gate add from a messaging platform is refused for EVERY sender including the owner. Security-correct; the feature is simply unavailable until an admin id is configured. Configuring it grants host-shell rights to a chat identity -- owner's call, deliberately not set by this run.",
+        "report": "~/.hermes/evolution/upstream/2026-12-03.md"
+      },
+      {
+        "ghsa": "GHSA-p22p-9ph6-gmrh",
+        "severity": "high",
+        "published": "2026-11-19T15:18:44Z",
+        "summary": "Bot Desktop screen env file from the terminal backend sets arbitrary environment variables for agent-machine processes",
+        "affected_range": ">= 0.21.6, < 0.23.2",
+        "verdict": "not-affected",
+        "verified_at": "2026-12-02",
+        "evidence": [
+          "our hermes_cli.__version__ 0.21.5 is below the affected floor 0.21.6",
+          "tools/bot_desktop/sandbox_host.py (the module concerned) does not exist in this tree"
+        ],
+        "note": "carried from the 2026-12-02 run, which re-confirmed both routes live; not re-measured 2026-12-03 (no tree change since)"
+      }
+    ],
+    "advisories_checked_at": "2026-12-03",
+    "advisories_source": "gh api repos/nousresearch/hermes-agent/security-advisories"
   },
   "release_assessment_20261108": {
     "latest_release_checked": "v0.23.0",
