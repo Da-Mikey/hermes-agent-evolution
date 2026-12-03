@@ -260,14 +260,14 @@ class TestExplorationAlternativeHint:
         # #625 follow-up: the hint should explicitly advise repo_map FIRST.
         assert "call `repo_map` FIRST" in n
 
-    def test_search_files_regular_nudge_suggests_repo_map_first(self):
-        # search_files is short-circuit-prone on SAME args (#467); use varied
-        # args so the generic repeat_threshold path fires instead, matching
-        # #625's actual pattern (different queries, not a repeated one).
-        n = maybe_nudge(self._varied_args_run("search_files", 8))
-        assert n is not None
-        assert "repo_map" in n and "delegate_task" in n
-        assert "call `repo_map` FIRST" in n
+    def test_search_files_distinct_successful_run_is_quiet(self):
+        # #625's real pattern was 14 consecutive search_files calls with
+        # DIFFERENT queries, every one succeeding. #485bac gates the advisory
+        # branch on evidence of being stuck (a trailing failure, or identical
+        # arguments), so eight distinct successful queries are exploration, not
+        # a spiral. Length alone still escalates at 15 — see
+        # test_search_files_escalated_nudge_suggests_alternatives below.
+        assert maybe_nudge(self._varied_args_run("search_files", 8)) is None
 
     def test_read_file_regular_nudge_suggests_alternatives(self):
         # read_file is idempotent (repeat_threshold=8); 8 calls -> regular nudge.
@@ -275,11 +275,14 @@ class TestExplorationAlternativeHint:
         assert n is not None
         assert "repo_map" in n and "delegate_task" in n
 
-    def test_search_files_regular_nudge_suggests_alternatives(self):
-        # search_files is short-circuit-prone on SAME args (#467); use varied
-        # args so the generic repeat_threshold path fires instead, matching
-        # #625's actual pattern (different queries, not a repeated one).
-        n = maybe_nudge(self._varied_args_run("search_files", 8))
+    def test_search_files_stuck_run_still_gets_the_alternatives(self):
+        # The generic repeat branch still fires when the run is genuinely stuck
+        # — seven distinct successes then a failure resolves nothing — and the
+        # #625 exploration hint must still ride along with it.
+        msgs = self._varied_args_run("search_files", 7)
+        msgs.append(_asst("search_files", args=json.dumps({"path": "last.py"}), call_id="c7"))
+        msgs.append(_result("error: boom", call_id="c7"))
+        n = maybe_nudge(msgs)
         assert n is not None
         assert "repo_map" in n and "delegate_task" in n
 
