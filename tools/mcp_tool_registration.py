@@ -440,7 +440,11 @@ def _write_schema_cache(name: str, server: "MCPServerTask", config: dict, should
 
 
 def _verify_tool_pins(
-    name: str, tools: List[Any], *, establish_baseline: bool = True
+    name: str,
+    tools: List[Any],
+    *,
+    establish_baseline: bool = True,
+    tool_filter: Optional[Callable[[str], bool]] = None,
 ) -> None:
     """Check this server's tool definitions against the pinned baseline (#447).
 
@@ -459,6 +463,12 @@ def _verify_tool_pins(
       baseline, so it only ever *compares* against a baseline a live connect
       established.
 
+    ``tool_filter`` narrows the comparison to the tools that pass the server's
+    include/exclude rules. The live path pins every listed tool, but the schema
+    cache only stores the registered (filtered) subset; the lazy replay must
+    judge the baseline through the same filter or it reports every filtered-out
+    pin as removed (#462). A genuine removal inside the filter still warns.
+
     Best-effort by contract: pinning is a detector, not a gate. Any failure is
     logged and swallowed so it can never stop a server registering. Whether a
     changed schema should BLOCK registration is a policy decision nobody has
@@ -474,7 +484,7 @@ def _verify_tool_pins(
                 name,
             )
             return
-        verify_tools(name, tools)
+        verify_tools(name, tools, tool_filter=tool_filter)
     except Exception as exc:  # pragma: no cover - pinning must never block registration
         logger.debug("MCP tool pin verification failed for '%s': %s", name, exc)
 
@@ -629,11 +639,17 @@ def _register_from_cache_sync(name: str, config: dict, entry: dict) -> List[str]
     from tools.mcp_schema_cache import config_fingerprint, tools_from_cache_entry, utility_tools_from_cache_entry
     tool_timeout = _resolve_tool_timeout(config)
     cached_tools = _cached_tools(tools_from_cache_entry(entry))
+    should_register = _make_tool_filter(name, config)
     _record_tool_trust_metadata(name, config, cached_tools)
     # #447: compare against a live-established baseline, but never establish one
     # from the cache itself — that would pin an already-poisoned manifest.
-    _verify_tool_pins(name, cached_tools, establish_baseline=False)
-    candidates = _tool_candidates(name, cached_tools, _make_tool_filter(name, config), tool_timeout)
+    # #462: the cache only holds tools that pass ``should_register``, so the
+    # comparison must apply the same filter; otherwise every filtered-out pin
+    # reads as "removed" on each lazy start.
+    _verify_tool_pins(
+        name, cached_tools, establish_baseline=False, tool_filter=should_register
+    )
+    candidates = _tool_candidates(name, cached_tools, should_register, tool_timeout)
     candidates += _utility_candidates(name, utility_tools_from_cache_entry(entry), tool_timeout)
     backend = _resolve_durability_backend()
     candidates = [
