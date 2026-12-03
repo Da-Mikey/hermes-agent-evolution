@@ -63,6 +63,18 @@ DEFAULT_MAX_REGRESSIONS = 0
 PROMOTE = "promote"
 BLOCK = "block"
 
+#: Nothing was measured. Distinct from :data:`BLOCK` on purpose: "we scored
+#: zero probes and therefore cannot say whether anything regressed" is the
+#: absence of evidence, not a measured regression (#508). It is still a
+#: blocking verdict — an unattended merge must not read a vacuous comparison
+#: as a clean one — but naming it separately keeps the two cases auditable.
+NO_DATA = "no-data"
+
+#: The only cells that represent a scored pair: the probe produced a usable
+#: result in *both* runs. Missing and inconclusive cells are unmeasurable and
+#: cannot vote on the verdict, so the comparable count is the sum of these.
+COMPARABLE_CELLS = (REGRESSION, FIX, HELD, STILL_BROKEN)
+
 
 def _load_score_edit():
     """Import the headroom scorer, or ``None`` when ``evolution.lib`` is absent.
@@ -98,6 +110,17 @@ class FlipTable:
 
     def count(self, cell: str) -> int:
         return sum(1 for c in self.cells.values() if c == cell)
+
+    def count_comparable(self) -> int:
+        """Number of probes the comparison actually scored.
+
+        Only :data:`COMPARABLE_CELLS` count: a probe missing from either run
+        has no pair to judge, and one the harness could not evaluate has no
+        usable pair either. When this is zero the table is *vacuous* — the
+        caller must fail closed rather than read "0 regressions" out of 0
+        samples as "verified clean" (#508).
+        """
+        return sum(self.count(cell) for cell in COMPARABLE_CELLS)
 
     @property
     def regressions(self) -> List[str]:
@@ -179,7 +202,9 @@ class FlipVerdict:
 
     @property
     def blocked(self) -> bool:
-        return self.verdict == BLOCK
+        # NO_DATA blocks too: the gate's job is to stop a merge it could not
+        # verify, and a vacuous comparison verified nothing (#508).
+        return self.verdict in (BLOCK, NO_DATA)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -314,6 +339,14 @@ def flip_verdict(
     probe set is frozen by contract (#1355); one going missing means either the
     set was mutated or the run did not complete, and both make the comparison
     unsound rather than merely incomplete.
+
+    Fails closed on a vacuous table (#508): when no probe was actually scored
+    — the table is empty, every probe is missing from one run, or every probe
+    is inconclusive in at least one run — the verdict is :data:`NO_DATA`,
+    never :data:`PROMOTE`. ``max_regressions`` cannot be satisfied by
+    measuring nothing: "0 regressions" out of 0 comparable probes is absent
+    evidence, and the merge gate treats absent evidence as a block. A specific
+    missing-after block is still reported as such, since it names the probe.
     """
     regressions = table.regressions
     fixes = table.fixes
@@ -336,6 +369,26 @@ def flip_verdict(
                 fixes=fixes,
                 inconclusive=inconclusive,
             )
+
+    if table.count_comparable() == 0:
+        # Nothing was scored, so there is no evidence to promote on. The empty
+        # table, an all-missing-before table (``{}`` vs one probe), and an
+        # all-inconclusive table all land here. Reported as its own verdict so
+        # the merge gate can name it FLIP_GATE_NO_DATA instead of the generic
+        # block, and so a reader can tell "measured nothing" apart from
+        # "measured a regression" (#508).
+        return FlipVerdict(
+            verdict=NO_DATA,
+            reason=(
+                f"no comparable probes: 0 of {len(table.cells)} probe(s) could "
+                f"be scored (absent from one run or inconclusive), so this "
+                f"comparison measured nothing and cannot verify regressions"
+                f"{note}"
+            ),
+            regressions=regressions,
+            fixes=fixes,
+            inconclusive=inconclusive,
+        )
 
     if n_reg > max_regressions:
         return FlipVerdict(
@@ -408,7 +461,8 @@ def _usage() -> str:
         "[--max-regressions N] [--allow-missing]\n"
         "  Each file maps probe id -> result (bool, status string, or an object\n"
         "  with passed/ok/success/status).\n"
-        "  Exit 0 = promote, 1 = block, 2 = bad input."
+        "  Exit 0 = promote, 1 = block (including no comparable probes), "
+        "2 = bad input."
     )
 
 
