@@ -501,8 +501,16 @@ def detect_test_iteration_loop(
     Scans the trailing terminal tool-call turns (allowing intervening
     non-terminal calls like patch/write_file) for a repeated test/lint command
     pattern. If a test-command family appears >= ``_TEST_LOOP_THRESHOLD`` times
-    with at least one failure among the results, returns a nudge string with
+    and the MOST RECENT run is still failing, returns a nudge string with
     test-scoping advice. Returns None when no test-iteration loop is found.
+
+    The gate is the latest result, not "a failure happened somewhere in the
+    turn" (#1328, issue 4f5ef4d2ad): a count is not a state check. Once any
+    run had failed, the old predicate re-fired for every later iteration even
+    after the failure was fixed and the suite went green — measured live
+    2026-12-03 as five consecutive nudges on a run whose last two results were
+    263 passed, then 564 passed, each telling the agent to stop running tests.
+    ``test_runs`` is built newest-first, so ``test_runs[0]`` is the latest.
     """
     test_runs: List[Tuple[str, bool]] = []
     i = len(messages) - 1
@@ -540,13 +548,16 @@ def detect_test_iteration_loop(
 
     if len(test_runs) < _TEST_LOOP_THRESHOLD:
         return None
-    if not any(failed for _cmd, failed in test_runs):
+    # State, not history: only fire while the LATEST result is still a failure.
+    # `any(failed ...)` kept nudging a green run for the rest of the turn.
+    if not test_runs[0][1]:
         return None
 
     count = len(test_runs)
     return (
         f"[loop-guard] SEMANTIC TEST LOOP: You have run a test/lint command "
-        f"{count} times in this turn, with at least one failure. This is a "
+        f"{count} times in this turn, and the most recent run is still "
+        f"failing. This is a "
         f"test-iteration loop (#1328). STOP re-running the full test suite. "
         f"Instead:\n"
         f"  1. Read the ACTUAL error message from the last failing run.\n"
