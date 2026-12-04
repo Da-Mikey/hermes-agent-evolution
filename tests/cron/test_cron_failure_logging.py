@@ -27,16 +27,28 @@ from cron.scheduler import build_cron_failure_digest
 
 @pytest.fixture(autouse=True)
 def _patch_hermes_home(tmp_path, monkeypatch):
-    """Redirect HERMES_HOME and scheduler's internal override to a temp dir."""
+    """Redirect HERMES_HOME and the cron module globals to a temp dir.
+
+    Every global is set through ``monkeypatch`` so it is reverted when the test
+    ends. Assigning to them directly (as this fixture used to) left
+    ``cron.jobs.JOBS_FILE`` and friends pointing into this module's ``tmp_path``
+    for the rest of the session: pytest discarded that directory after the last
+    test here, so a later test that listed jobs read a store that no longer
+    existed and saw an empty list (#434).
+    """
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    scheduler._hermes_home = tmp_path
-    jobs.HERMES_DIR = tmp_path
-    jobs.CRON_DIR = tmp_path / "cron"
-    jobs.OUTPUT_DIR = jobs.CRON_DIR / "output"
-    jobs.FAILURE_DIR = jobs.CRON_DIR / "failures"
-    jobs.JOBS_FILE = jobs.CRON_DIR / "jobs.json"
-    jobs.TICKER_HEARTBEAT_FILE = jobs.CRON_DIR / "ticker_heartbeat"
-    jobs.TICKER_SUCCESS_FILE = jobs.CRON_DIR / "ticker_last_success"
+    monkeypatch.setattr(scheduler, "_hermes_home", tmp_path)
+    monkeypatch.setattr(jobs, "HERMES_DIR", tmp_path)
+    monkeypatch.setattr(jobs, "CRON_DIR", tmp_path / "cron")
+    monkeypatch.setattr(jobs, "OUTPUT_DIR", tmp_path / "cron" / "output")
+    monkeypatch.setattr(jobs, "FAILURE_DIR", tmp_path / "cron" / "failures")
+    monkeypatch.setattr(jobs, "JOBS_FILE", tmp_path / "cron" / "jobs.json")
+    monkeypatch.setattr(
+        jobs, "TICKER_HEARTBEAT_FILE", tmp_path / "cron" / "ticker_heartbeat"
+    )
+    monkeypatch.setattr(
+        jobs, "TICKER_SUCCESS_FILE", tmp_path / "cron" / "ticker_last_success"
+    )
     jobs.ensure_dirs()
 
 
@@ -123,6 +135,7 @@ def test_run_one_job_skips_failure_record_on_success(monkeypatch):
     Previously, success=true records flooded the directory making it useless.
     Now only genuine failures get persisted.
     """
+
     def fake_run_job(job, **kw):
         return True, "all good", "final response", None
 
