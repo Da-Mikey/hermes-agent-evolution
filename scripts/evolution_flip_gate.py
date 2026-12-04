@@ -223,13 +223,18 @@ def _passed(value: Any) -> bool:
     ``passed``/``pass``/``ok``/``success``, or a status string. Anything
     unrecognised is treated as a FAIL — an unreadable result must not be able
     to look like a pass and let a regression through.
+
+    A dict's recognised key is parsed by these same rules rather than by Python
+    truthiness: ``{"passed": "false"}`` is a truthy *string* but a failure, and
+    reading it as a pass scored a regressed probe P->P so the merge gate
+    admitted the PR (#516).
     """
     if isinstance(value, bool):
         return value
     if isinstance(value, dict):
         for key in ("passed", "pass", "ok", "success"):
             if key in value:
-                return bool(value[key])
+                return _passed(value[key])
         status = str(value.get("status", "")).strip().lower()
         if status:
             return status in ("pass", "passed", "ok", "success")
