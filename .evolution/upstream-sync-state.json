@@ -117,7 +117,7 @@
         "note": "carried from the 2026-12-02 run, which re-confirmed both routes live; not re-measured 2026-12-03 (no tree change since)"
       }
     ],
-    "advisories_checked_at": "2026-12-03",
+    "advisories_checked_at": "2026-12-04",
     "advisories_source": "gh api repos/nousresearch/hermes-agent/security-advisories"
   },
   "release_assessment_20261108": {
@@ -199,5 +199,77 @@
     "open_pr_state_at_run": "8 PRs open, all mergeable=MERGEABLE with SUCCESS/SKIPPED checks, none merged: #369 (state), #368 (pipe-to-shell launchers), #362 (redaction hardening, 44 commits), #324 (CDP metadata floor), #294 (dependency CVEs), #276 (plugin gate on websockets), #264 (revoked allowlist), #191 (v0.21.6 security). Four are security work with no path to main except an owner merge click - that is the outstanding exposure, not v0.23.1.",
     "report": "~/.hermes/evolution/upstream/2026-11-11.md",
     "_note": "v0.23.1 is NOT merged. integrated_tag deliberately stays v2026.9.24 and synced_through_commit is untouched: release-track assessments are recorded here, not in the incremental cursor."
+  },
+  "release_assessment_20261204": {
+    "latest_release_checked": "v0.23.6",
+    "published_at": "2026-12-02T05:35:59Z",
+    "run_date": "2026-12-04",
+    "marker_guard": "git merge-base --is-ancestor v0.23.6 origin/main -> FALSE (not integrated). Anchor v2026.9.24 ancestor of origin/main -> TRUE (last integrated release intact).",
+    "release_position": "No new release: gh release list --limit 12 returns v0.23.6 as Latest; everything newer is a canary pre-release. Decision unchanged: defer-full-merge on the 336 conflicting paths measured 2026-12-02. Not re-measured today because the tag did not move and the number could only be re-derived from the same inputs. Being behind unreleased upstream/main churn is normal weather under release-tracking, not a backlog to drain.",
+    "divergence": {
+      "behind_upstream_main": 40147,
+      "ahead_of_upstream_main": 1768,
+      "note": "measured this run, not carried"
+    },
+    "window": {
+      "base": "67b0134d3d2f0c3a777345899ef6a67793bded9a (previous run's boundary)",
+      "commits": 3699,
+      "severity_candidates_triaged": 1035,
+      "within_drift_40": 21,
+      "method": "evolution/scripts/drift_triage.py, drift = changed lines between our file and the picked commit's parent; DRIFT_REPO pointed at the install tree read-only, no checkout"
+    },
+    "new_candidates_this_run": [
+      {
+        "sha": "71c5b06913",
+        "summary": "fix(auth): an existing shared auth.lock is always the one taken",
+        "drift": 25,
+        "verdict": "inapplicable",
+        "reason": "hermes_cli/auth_store_paths.py does not exist in this fork (our lock is hermes_cli/auth.py:652, auth_path.with_suffix('.lock'), with no realpath resolution). The bug needs two homes whose auth.json links one shared store; measured on the live host 2026-12-04, all five auth.json files (root plus the athena/devyn/hestia/odysseus profiles) are real files, none symlinked. No shape here for the split-lock path."
+      },
+      {
+        "sha": "b70a0d888c",
+        "summary": "fix(auth): the read-only lock fallback reads with utf-8-sig",
+        "drift": 39,
+        "verdict": "inapplicable",
+        "reason": "Same absent module. The commit message itself states behaviour is unchanged (a Windows BOM lint), so there is nothing to carry even if the module existed."
+      }
+    ],
+    "deferred_approval_cluster": {
+      "commits": ["817088ebc3", "d6b0e09a90", "e15138bfc4", "ceb18d1dba", "34badea02b", "34a314972c"],
+      "what": "Upstream refuses remote repo writes in turns nobody is attending, and threads a -q turn-lineage stamp through the approval gate.",
+      "verdict": "defer - rides with the full merge",
+      "reason": "Architecturally absent, not merely drifted: there is no approval/ package in this fork (ours is tools/approval.py + tools/approval_context.py) and agent/turn_lineage.py does not exist. Measured drift on the shared files that do exist is 1,585-1,615 lines on approval/gate.py alone.",
+      "owner_note": "Adopting upstream's rule wholesale would also refuse the pushes this very job makes every run, so a merge would need a carve-out for scheduled jobs. Recorded so a future run does not 'fix' it blind."
+    },
+    "unverified_followup": {
+      "commit": "51be53e652",
+      "summary": "docs(security): say which quotes the quoted-word pass keeps under approvals.deny",
+      "status": "NOT verified this run",
+      "reason": "Documentation only; the code fix it documents was not located inside this window, so no claim is made about whether this fork has the same quoted-word behaviour. Named rather than dropped."
+    },
+    "dependency_advisories_measured": {
+      "method": "GitHub advisory ranges (gh api advisories/<ghsa>) compared against the versions actually resolved in our three lockfiles, never inferred from upstream's diff",
+      "shipped_pr": 515,
+      "branch": "fix/security-deps-dompurify-tar-20261204",
+      "commit": "39a32a6fe6",
+      "bumped": {
+        "dompurify": "3.4.13 -> 3.5.0 (GHSA-hrxw-jjj6-2g2j high, patched 3.5.0; also GHSA-qm7q-q8h9-jg8q medium, patched 3.4.18)",
+        "tar": "7.5.22 -> 7.5.24 (GHSA-ph3c-p786-j4rp high, patched 7.5.24)"
+      },
+      "verified": "differential smoke: all four call-site option sets (svg USE_PROFILES, svgFilters, local-preview WHOLE_DOCUMENT+FORBID_TAGS/FORBID_ATTR) byte-identical on 3.4.13 and 3.5.0 (hash 50c8d3c63f1bfea5) - proves no regression, does NOT prove the advisory was live here; PAYLOAD SET DID NOT DISTINGUISH THE VERSIONS and is reported as such. npm ci --dry-run green at root (1346 pkgs) and website (1388). lock/manifest sync checker IN SYNC, and proven to FAIL on a mutated lock copy.",
+      "not_taken": {
+        "cross-spawn 7.0.6": "CVE-2026-137199 critical, but the injection is Windows batch spawning and this host is Linux - present, not reachable",
+        "ws 8.21.1 / 8.21.3 / 7.5.12": "GHSA-37g9-w4hg-h9qr high; transitive, no manifest declares it (a correct override differs per major: 7.x -> 7.5.14, 8.x -> 8.23.0), and the DoS is pong-driven against a WS server we do not expose",
+        "semver/glob/react-router/terser/http-proxy-middleware": "our pinned majors fall outside the advisory ranges, checked per package"
+      },
+      "residual_risk": "the dompurify fix is preventive: our call sites never set SAFE_FOR_TEMPLATES, the flag the advisory names. tar is devOptional in the runtime graph, so it is a pack/build-time dependency, not a serving path."
+    },
+    "shipped_this_run": {
+      "pr": 515,
+      "commit": "39a32a6fe6",
+      "files": "5 (3 manifests, 2 locks), 15 changed lines",
+      "ci": "not yet run at the time of writing; branch pushed, PR opened, merge owner-gated"
+    },
+    "_note": "v0.23.6 is NOT merged. integrated_tag deliberately stays v2026.9.24 and synced_through_commit is untouched (298bb93d39): release-track work is recorded here, not in the incremental cursor."
   }
 }
