@@ -54,6 +54,30 @@ class TestPassedCoercion:
         assert _passed({}) is False
         assert _passed({"weird": "shape"}) is False
 
+    def test_recognised_key_carrying_a_non_bool_value(self):
+        """#516: a recognised key is parsed, never truthied.
+
+        ``{"passed": "false"}`` is a truthy *string*. Reading it as a pass
+        scored a regressed probe P->P, so ``flip_verdict`` returned PROMOTE and
+        the merge gate admitted the PR.
+        """
+        for key in ("passed", "pass", "ok", "success"):
+            assert _passed({key: "false"}) is False
+            assert _passed({key: "no"}) is False
+            assert _passed({key: "fail"}) is False
+            assert _passed({key: ""}) is False
+            assert _passed({key: "maybe"}) is False
+            assert _passed({key: "true"}) is True
+            assert _passed({key: "pass"}) is True
+            assert _passed({key: "PASSED"}) is True
+
+    def test_recognised_key_with_a_nested_result(self):
+        """The value may itself be a result shape; it is parsed the same way."""
+        assert _passed({"passed": {"status": "fail"}}) is False
+        assert _passed({"passed": {"ok": False}}) is False
+        assert _passed({"passed": {"ok": "yes"}}) is False
+        assert _passed({"passed": {"ok": True}}) is True
+
 
 class TestCompareRuns:
     def test_four_cells(self):
@@ -76,13 +100,30 @@ class TestCompareRuns:
         assert table.fixes == ["c"]
 
     def test_missing_probes_are_marked_not_dropped(self):
-        table = compare_runs(before={"a": True, "gone": True}, after={"a": True, "new": True})
+        table = compare_runs(
+            before={"a": True, "gone": True}, after={"a": True, "new": True}
+        )
         assert table.cells["gone"] == MISSING_AFTER
         assert table.cells["new"] == MISSING_BEFORE
         assert len(table.cells) == 3
 
     def test_empty_runs(self):
         assert compare_runs({}, {}).cells == {}
+
+    def test_string_false_in_after_run_is_a_regression(self):
+        """#516 end to end: a failed probe must block, never promote.
+
+        The truthiness coercion scored this P->P, so ``flip_verdict`` returned
+        PROMOTE and the merge gate would have admitted a regressing PR.
+        """
+        table = compare_runs(
+            before={"probe-a": {"passed": True}},
+            after={"probe-a": {"passed": "false"}},
+        )
+        assert table.cells["probe-a"] == REGRESSION
+        verdict = flip_verdict(table)
+        assert verdict.verdict == BLOCK
+        assert verdict.regressions == ["probe-a"]
 
 
 class TestFlipVerdict:
