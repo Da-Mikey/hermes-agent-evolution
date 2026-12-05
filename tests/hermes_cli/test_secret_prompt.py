@@ -54,3 +54,31 @@ def test_masked_secret_prompt_falls_back_to_getpass_for_non_tty(monkeypatch):
     monkeypatch.setattr("getpass.getpass", lambda prompt: f"value from {prompt}")
 
     assert masked_secret_prompt("API key: ") == "value from API key: "
+
+
+@pytest.mark.parametrize(
+    ("control", "name"),
+    [
+        ("\x15", "Ctrl-U"),
+        ("\x17", "Ctrl-W"),
+        ("\x01", "Ctrl-A"),
+        ("\t", "TAB"),
+        ("\x0c", "Ctrl-L"),
+    ],
+)
+def test_collect_masked_input_drops_bare_control_keys(control, name):
+    value, output = _run_collect(f"ab{control}cd\n")
+
+    assert value == "abcd", f"{name} was stored verbatim inside the secret"
+    # The mask is written once per stored character, so a leaked control byte also renders an
+    # extra bullet the user has no way to account for.
+    assert output == "API key: ****\r\n"
+
+
+def test_collect_masked_input_stores_no_control_byte_outside_the_handled_cases():
+    handled = {"\r", "\n", "\b", "\x03", "\x04", "\x1a", "\x1b"}
+    sweep = "".join(chr(i) for i in range(0x20) if chr(i) not in handled) + "\n"
+
+    value, _ = _run_collect(sweep)
+
+    assert value == ""
