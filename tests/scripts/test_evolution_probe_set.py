@@ -187,6 +187,55 @@ class TestStorage:
         files = list(tmp_path.glob("*.json"))
         assert len(files) == 3
 
+    def test_save_refuses_to_overwrite_frozen_set(self, tmp_path: Path):
+        """A second save for the same skill must not clobber the baseline (#521)."""
+        skill = "frozen-skill"
+        save_probe_set(
+            ProbeSet(
+                skill_name=skill,
+                probes=[Probe(id="p1", input="2+2", expected_behavior="4")],
+            ),
+            store_dir=tmp_path,
+        )
+
+        with pytest.raises(FileExistsError) as excinfo:
+            save_probe_set(
+                ProbeSet(
+                    skill_name=skill,
+                    probes=[Probe(id="p2", input="3+3", expected_behavior="6")],
+                ),
+                store_dir=tmp_path,
+            )
+        assert "frozen" in str(excinfo.value)
+
+        # The original baseline survives untouched, and no extra file appeared.
+        loaded = load_probe_set(skill, store_dir=tmp_path)
+        assert loaded is not None
+        assert loaded.probe_ids == ["p1"]
+        assert sorted(p.name for p in tmp_path.glob("*.json")) == [f"{skill}.json"]
+
+    def test_save_overwrite_true_replaces_set_deliberately(self, tmp_path: Path):
+        skill = "replace-skill"
+        save_probe_set(
+            ProbeSet(
+                skill_name=skill,
+                probes=[Probe(id="p1", input="2+2", expected_behavior="4")],
+            ),
+            store_dir=tmp_path,
+        )
+        save_probe_set(
+            ProbeSet(
+                skill_name=skill,
+                probes=[Probe(id="p2", input="3+3", expected_behavior="6")],
+            ),
+            store_dir=tmp_path,
+            overwrite=True,
+        )
+
+        loaded = load_probe_set(skill, store_dir=tmp_path)
+        assert loaded is not None
+        assert loaded.probe_ids == ["p2"]
+
 
 # ---------------------------------------------------------------------------
 # Integration: JSON on disk is valid

@@ -69,7 +69,9 @@ class ProbeSet:
     The set is *frozen* once created: the same probes must be re-run against
     every version of the skill so that P→F / F→P deltas are meaningful. Version
     bumps (adding/removing probes) create a NEW file, not a mutation of the old
-    one — the old file is the baseline for comparison.
+    one — the old file is the baseline for comparison. :func:`save_probe_set`
+    enforces this: it refuses to overwrite an existing set unless the caller
+    asks for it explicitly (#521).
     """
 
     skill_name: str
@@ -131,17 +133,38 @@ def _probe_path(skill_name: str, store_dir: Optional[Path] = None) -> Path:
 def save_probe_set(
     probe_set: ProbeSet,
     store_dir: Optional[Path] = None,
+    *,
+    overwrite: bool = False,
 ) -> Path:
     """Persist a ``ProbeSet`` to ``{store_dir}/{skill_name}.json``.
 
     Creates ``store_dir`` if it does not exist. Returns the path written.
+
+    The frozen-set invariant is enforced here, not just documented: writing to
+    a path that already holds a probe set raises ``FileExistsError`` unless
+    ``overwrite=True`` is passed deliberately (#521). Mutating a frozen set in
+    place destroys the baseline the flip gate compares against, so the default
+    is to refuse and let the caller write a new version instead.
+
+    The create is exclusive (``open(..., "x")``), so two concurrent savers
+    cannot both win a check-then-write race.
     """
     path = _probe_path(probe_set.skill_name, store_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(probe_set.to_dict(), indent=2, sort_keys=True),
-        encoding="utf-8",
-    )
+    payload = json.dumps(probe_set.to_dict(), indent=2, sort_keys=True)
+    if overwrite:
+        path.write_text(payload, encoding="utf-8")
+        return path
+    try:
+        with open(path, "x", encoding="utf-8") as fh:
+            fh.write(payload)
+    except FileExistsError:
+        raise FileExistsError(
+            f"{path} already exists — a frozen probe set must not be mutated in "
+            "place, or the flip gate loses the baseline it measures P→F / F→P "
+            "deltas against (#521); write a new probe set instead, or pass "
+            "overwrite=True to replace this one deliberately"
+        ) from None
     return path
 
 
