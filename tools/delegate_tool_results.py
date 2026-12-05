@@ -184,10 +184,97 @@ def _spill_summary_to_file(task_index: int, summary: str) -> Optional[str]:
         logger.debug("Failed to spill subagent summary to file: %s", exc)
         return None
 
-def _trim_summary_with_footer(summary: str, cap: int, task_index: int) -> tuple[str, Optional[str]]:
+# The handoff keys a caller may machine-supply alongside the free-text summary.
+# Anything not present is simply not rendered, so a free-text-only entry keeps
+# the exact pre-#440 code path.
+_HANDOFF_KEYS = ("verified", "blockers", "artifacts")
+
+# Bounds for the re-emitted block: it sits OUTSIDE the head/tail budget, so it
+# must stay a small, fixed overhead no matter how much the child wrote.
+_HANDOFF_MAX_ITEMS = 20
+_HANDOFF_MAX_ITEM_CHARS = 500
+
+
+def _handoff_record_from_entry(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The machine-derived handoff fields available on a child result ``entry``.
+
+    This is the plumbing that lets trimming see a record at all (#440). Two
+    sources, both already on the entry: the JSON a schema-validated child
+    returns (``verified`` / ``blockers`` / ``artifacts`` travel there), and a
+    failed child's ``error`` (a genuine blocker). Returns ``None`` when the
+    entry carries nothing structured, so pure free-text summaries take the
+    unchanged window and footer path byte-for-byte.
+    """
+    if not isinstance(entry, dict):
+        return None
+    record: Dict[str, Any] = {}
+    summary = entry.get("summary")
+    if entry.get("schema_valid") is True and isinstance(summary, str) and summary.lstrip().startswith(("{", "[")):
+        try:
+            from tools.delegation_output_schema import extract_json_candidate
+            parsed = json.loads(extract_json_candidate(summary))
+        except Exception:
+            parsed = None
+        if isinstance(parsed, dict):
+            for key in _HANDOFF_KEYS:
+                if key in parsed:
+                    record[key] = parsed[key]
+    if not record:
+        error = entry.get("error")
+        if isinstance(error, str) and error.strip():
+            record["blockers"] = [error.strip()]
+        artifacts = entry.get("artifacts")
+        if artifacts:
+            record["artifacts"] = artifacts
+    return record or None
+
+
+def _render_handoff_record(structured: Dict[str, Any]) -> str:
+    """Render the structured handoff fields as a block re-emitted after the tail.
+
+    ``blockers`` is always named: an empty list means the child explicitly
+    claimed no blockers, which is different from the field being absent. Each
+    item is bounded so this block cannot itself become the context hazard it
+    is meant to prevent.
+    """
+    lines = ["", "──── [HANDOFF RECORD — re-emitted outside the omission window] ────"]
+
+    def _bounded(items: Any) -> List[str]:
+        if isinstance(items, (list, tuple)):
+            values = [str(item).strip() for item in items[:_HANDOFF_MAX_ITEMS]]
+        else:
+            values = [str(items).strip()]
+        return [value[:_HANDOFF_MAX_ITEM_CHARS] for value in values if value]
+
+    if "verified" in structured:
+        lines.append(f"verified: {structured['verified']}")
+    if "blockers" in structured:
+        blockers = _bounded(structured.get("blockers"))
+        if blockers:
+            lines.append("blockers:")
+            lines.extend(f"  - {blocker}" for blocker in blockers)
+        else:
+            lines.append("blockers: none")
+    if "artifacts" in structured:
+        artifacts = _bounded(structured.get("artifacts"))
+        if artifacts:
+            lines.append("artifacts: " + ", ".join(artifacts))
+    lines.append("─" * 59)
+    return "\n".join(lines)
+
+
+def _trim_summary_with_footer(
+    summary: str, cap: int, task_index: int, structured: Optional[Dict[str, Any]] = None,
+) -> tuple[str, Optional[str]]:
     """``(model_text, spill_path)`` for one over-budget summary: a ~75% head / ~25% tail window snapped to line
     boundaries (so the opening AND the closing outcomes/files-changed/issues both survive), the full text spilled
-    to disk, and a footer giving the exact ``read_file offset=`` for the omitted middle."""
+    to disk, and a footer giving the exact ``read_file offset=`` for the omitted middle.
+
+    ``structured`` is an optional machine-built handoff record (``verified`` /
+    ``blockers`` / ``artifacts``). When supplied, it is re-emitted verbatim
+    AFTER the tail so the omission window cannot discard the one line that
+    limits a claim (#440). ``None`` keeps the original output byte-for-byte.
+    """
     original_len = len(summary)
     head_budget = int(cap * 0.75)
     tail_budget = cap - head_budget
@@ -198,6 +285,14 @@ def _trim_summary_with_footer(summary: str, cap: int, task_index: int) -> tuple[
     nl = tail.find("\n")
     if 0 <= nl < tail_budget * 0.5:
         tail = tail[nl + 1:]
+
+    # Only a populated record earns the extra block and the altered marker;
+    # anything else must reproduce today's text exactly (backward compat).
+    handoff_block = _render_handoff_record(structured) if structured else ""
+    if handoff_block:
+        omission_marker = "\n\n[... middle omitted — structured handoff fields re-emitted below; see footer ...]\n\n"
+    else:
+        omission_marker = "\n\n[... middle omitted — see footer ...]\n\n"
 
     spill_path = _spill_summary_to_file(task_index, summary)
     if spill_path:
@@ -220,7 +315,7 @@ def _trim_summary_with_footer(summary: str, cap: int, task_index: int) -> tuple[
     else:
         footer_lines.append("Full output could not be stored to disk; the head+tail above is all that was preserved.")
     footer_lines.append("─" * 37)
-    return head + "\n\n[... middle omitted — see footer ...]\n\n" + tail + "\n".join(footer_lines), spill_path
+    return head + omission_marker + tail + handoff_block + "\n".join(footer_lines), spill_path
 
 def _parent_prompt_size_tokens(parent_agent) -> Optional[int]:
     """The parent's current prompt size: the aggregator's own last ``prompt_tokens`` (pre-MoA-fold), else
@@ -283,7 +378,12 @@ def _apply_summary_budget(results: List[Dict[str, Any]], parent_agent) -> None:
         summary = entry["summary"]
         if len(summary) <= cap:
             continue
-        model_text, spill_path = _trim_summary_with_footer(summary, cap, entry.get("task_index", -1))
+        # Machine-derived handoff fields travel outside the window; None (the
+        # free-text-only case) reproduces the pre-#440 output exactly.
+        structured = _handoff_record_from_entry(entry)
+        model_text, spill_path = _trim_summary_with_footer(
+            summary, cap, entry.get("task_index", -1), structured=structured,
+        )
         entry["summary"] = model_text
         entry["summary_truncated"] = True
         if spill_path:

@@ -162,3 +162,77 @@ def test_cache_replay_reaches_the_pin_guard_without_baseline(monkeypatch):
     assert name == "srv"
     assert [t.name for t in seen_tools] == ["a"]
     assert kwargs.get("establish_baseline") is False
+
+
+# --- #462: the replay must compare the population the cache can contain -----
+
+
+def _cache_entry(*names):
+    """A schema-cache entry shaped like ``_write_schema_cache`` writes it."""
+    return {
+        "tools": [
+            {
+                "name": n,
+                "description": "does a thing",
+                "inputSchema": {"type": "object", "properties": {}},
+            }
+            for n in names
+        ]
+    }
+
+
+def _stub_lazy_registration(monkeypatch):
+    """Keep the real pin comparison; neutralise registration side effects."""
+    monkeypatch.setattr(reg, "_record_tool_trust_metadata", lambda *a, **k: None)
+    monkeypatch.setattr(reg, "_tool_candidates", lambda *a, **k: [])
+    monkeypatch.setattr(reg, "_utility_candidates", lambda *a, **k: [])
+    monkeypatch.setattr(reg, "_resolve_durability_backend", lambda: None)
+    monkeypatch.setattr(reg, "_register_candidates", lambda *a, **k: [])
+
+
+def test_lazy_replay_ignores_tools_excluded_by_the_configured_filter(
+    pins_home, caplog, monkeypatch
+):
+    """#462: a live baseline records every listed tool, the cache only the filtered subset.
+
+    Replaying through the server's include filter must not call the filtered-out
+    pin "removed" — that produced a warning on every lazy start for a server
+    whose config never changed.
+    """
+    reg._verify_tool_pins("srv", [_tool("a"), _tool("b")])  # live baseline
+    _stub_lazy_registration(monkeypatch)
+
+    with caplog.at_level(logging.WARNING, logger="agent.mcp_tool_pinning"):
+        reg._register_from_cache_sync(
+            "srv", {"tools": {"include": ["a"]}}, _cache_entry("a")
+        )
+
+    assert not any(
+        "tool definitions changed" in record.getMessage() for record in caplog.records
+    ), "filtered-out pin was reported as a changed definition"
+
+
+def test_lazy_replay_still_reports_a_genuinely_removed_tool(
+    pins_home, caplog, monkeypatch
+):
+    """#462: filtering the comparison must not turn the guard into a no-op.
+
+    ``b`` passes the filter and is absent from the refreshed cache, so it is a
+    real removal; ``c`` is filtered out and must not be mentioned.
+    """
+    reg._verify_tool_pins("srv", [_tool("a"), _tool("b"), _tool("c")])
+    _stub_lazy_registration(monkeypatch)
+
+    with caplog.at_level(logging.WARNING, logger="agent.mcp_tool_pinning"):
+        reg._register_from_cache_sync(
+            "srv", {"tools": {"include": ["a", "b"]}}, _cache_entry("a")
+        )
+
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if "tool definitions changed" in record.getMessage()
+    ]
+    assert warnings, "a genuinely removed tool must still warn"
+    assert "removed: b." in warnings[0]
+    assert "removed: b, c" not in warnings[0]

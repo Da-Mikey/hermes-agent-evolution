@@ -22,7 +22,7 @@ import json
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set
 
 from hermes_constants import get_hermes_home
 
@@ -170,12 +170,28 @@ def save_pins(server_name: str, fingerprints: Dict[str, str]) -> None:
 def diff_pins(
     pinned: Dict[str, str],
     current: Dict[str, str],
+    *,
+    tool_filter: Optional[Callable[[str], bool]] = None,
 ) -> ToolPinDiff:
     """Compare pinned fingerprints against current ones.
+
+    ``tool_filter`` restricts the comparison to the tools a caller can
+    actually observe. The live path pins every tool a server lists, but the
+    schema cache the lazy path replays from only carries tools that pass the
+    server's ``tools.include``/``tools.exclude`` rules. Without applying that
+    same rule to the pinned side, every filtered-out tool would be reported as
+    removed on each lazy start (#462) even though nothing changed. Filtering
+    both sides keeps the comparison inside the population the cache can speak
+    for, while a pin that passes the filter and is missing from the cache is
+    still a genuine removal.
 
     Returns a ToolPinDiff describing added, removed, modified, and
     unchanged tools.
     """
+    if tool_filter is not None:
+        pinned = {name: fp for name, fp in pinned.items() if tool_filter(name)}
+        current = {name: fp for name, fp in current.items() if tool_filter(name)}
+
     pinned_names: Set[str] = set(pinned.keys())
     current_names: Set[str] = set(current.keys())
 
@@ -194,6 +210,8 @@ def diff_pins(
 def verify_tools(
     server_name: str,
     current_tools: List[Any],
+    *,
+    tool_filter: Optional[Callable[[str], bool]] = None,
 ) -> ToolPinDiff:
     """Verify MCP tool definitions against pinned fingerprints.
 
@@ -207,6 +225,11 @@ def verify_tools(
     Args:
         server_name: The MCP server's logical name from config.
         current_tools: List of MCP Tool objects from ``list_tools()``.
+        tool_filter: Optional predicate limiting the comparison to the tool
+            population the caller could observe (see ``diff_pins``). The
+            baseline still records every tool on first connection; the filter
+            only narrows what is judged on later comparisons, so a lazy replay
+            does not mistake cache-filtered tools for removals.
 
     Returns:
         ToolPinDiff describing any changes from the pinned state.
@@ -224,7 +247,7 @@ def verify_tools(
         )
         return ToolPinDiff(unchanged=sorted(current.keys()))
 
-    diff = diff_pins(pinned, current)
+    diff = diff_pins(pinned, current, tool_filter=tool_filter)
 
     if diff.has_changes:
         logger.warning(

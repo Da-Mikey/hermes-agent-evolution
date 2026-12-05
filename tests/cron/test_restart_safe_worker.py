@@ -1038,3 +1038,74 @@ def test_mark_job_run_clears_pending_slot_even_on_failure_and_retry_error(tmp_pa
     assert updated_job["next_run_at"] is not None
     assert updated_job["last_error"] == "simulated dispatch failure"
 
+
+def test_external_worker_registers_config_shell_hooks_before_running_the_job(
+    tmp_path, monkeypatch
+):
+    """A cron worker must have the declarative shell hooks in its registry.
+
+    The worker is a bare ``python -m cron.scheduler --external-worker-file`` entry: it
+    runs ``discover_plugins()`` but never the CLI/gateway startup that calls
+    ``agent.shell_hooks.register_from_config``. Its hook registry therefore held plugin
+    callbacks and ZERO shell hooks, so every ``pre_tool_call`` shell hook (the
+    automation-only skills boundary, the protected-data interlock, the turn-state gate)
+    was silently absent for cron sessions — and the guard's own log showed nothing,
+    because an unregistered hook cannot log its decision.
+
+    Registration must also happen BEFORE the job runs: the agent's first tool call is
+    what the hooks exist to judge.
+    """
+    import cron.scheduler as scheduler
+
+    payload = tmp_path / "payload.json"
+    ack = tmp_path / "exec-1.ready"
+    payload.write_text(
+        json.dumps({
+            "job": {"id": "job-1", "execution_id": "exec-1"},
+            "profile_home": str(tmp_path / "profile"),
+        }),
+        encoding="utf-8",
+    )
+    order = []
+    monkeypatch.setattr(
+        "cron.executions.adopt_claimed_execution",
+        lambda execution_id: {"id": execution_id, "status": "running"},
+    )
+    monkeypatch.setattr(
+        scheduler, "_register_config_shell_hooks", lambda: order.append("hooks")
+    )
+    monkeypatch.setattr(
+        scheduler, "run_one_job", lambda *_a, **_k: order.append("job") or True
+    )
+
+    assert scheduler._run_external_worker_payload(payload, ack) is True
+    assert order == ["hooks", "job"]
+
+
+def test_register_config_shell_hooks_uses_stored_consent_and_never_raises(monkeypatch):
+    """``accept_hooks=False`` is the worker's only viable consent mode.
+
+    The worker has no TTY, so a TTY prompt would block or silently skip. False lets
+    ``register_from_config`` resolve consent from the stored allowlist / env / config —
+    the same choice gateway startup makes.
+    """
+    import agent.shell_hooks as shell_hooks
+    import cron.scheduler as scheduler
+
+    seen = []
+    monkeypatch.setattr(
+        shell_hooks,
+        "register_from_config",
+        lambda cfg, accept_hooks=False: seen.append((cfg, accept_hooks)) or [],
+    )
+
+    scheduler._register_config_shell_hooks()
+    assert len(seen) == 1
+    assert seen[0][1] is False
+
+    def boom(*_a, **_k):
+        raise RuntimeError("registration blew up")
+
+    monkeypatch.setattr(shell_hooks, "register_from_config", boom)
+    scheduler._register_config_shell_hooks()  # must not raise into the worker
+
