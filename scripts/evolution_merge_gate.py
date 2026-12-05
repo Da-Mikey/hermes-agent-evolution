@@ -252,6 +252,23 @@ def check_flip_gate(
     return [f"FLIP_GATE_BLOCK: {verdict.reason}\n{summary}"]
 
 
+class UnreadableFloorScores:
+    """Marker: a floor-scores sidecar exists but could not be read or parsed.
+
+    Deliberately distinct from ``None``, which means "no sidecar file exists"
+    and turns the gate off as an opt-out (#1809). Passing this marker to
+    :func:`check_floor_gate` fails the gate CLOSED instead: the operator asked
+    for a floor check, so a sidecar we cannot read must not silently disarm it
+    (#520).
+    """
+
+    def __repr__(self) -> str:  # pragma: no cover - diagnostic helper only
+        return "FLOOR_SCORES_UNREADABLE"
+
+
+FLOOR_SCORES_UNREADABLE = UnreadableFloorScores()
+
+
 def check_floor_gate(
     floor_scores: Optional[Dict[str, Any]] = None,
     pr_metrics: Optional[Dict[str, Any]] = None,
@@ -270,8 +287,17 @@ def check_floor_gate(
 
     Fail-closed: when floor scores *are* available but ``pr_metrics`` is
     ``None`` (the PR's metrics were not provided), the gate cannot verify the
-    PR clears the floor → block the unattended merge.
+    PR clears the floor → block the unattended merge. The same applies when
+    the sidecar exists but could not be parsed (``floor_scores`` is
+    :data:`FLOOR_SCORES_UNREADABLE`), and when a floor value is not a number.
     """
+    if floor_scores is FLOOR_SCORES_UNREADABLE:
+        return [
+            "FLOOR_GATE_NO_DATA: floor-scores file exists but could not be "
+            "parsed — cannot verify the PR clears the null-agent floor; "
+            "refusing unattended self-merge (#520)"
+        ]
+
     if not floor_scores:
         return []  # no floor scores → opt-out, merge as before
 
@@ -287,7 +313,14 @@ def check_floor_gate(
         try:
             floor_val = float(floor)
         except (TypeError, ValueError):
-            continue  # non-numeric floor → skip that metric, don't block
+            # A typo'd floor value must not remove the metric from the check
+            # (#520): we cannot verify the PR clears a floor we cannot read.
+            violations.append(
+                f"FLOOR_GATE_BAD_FLOOR: '{metric}' has a non-numeric floor "
+                f"{floor!r} — cannot verify the PR clears it; refusing "
+                "unattended self-merge (#520)"
+            )
+            continue
         pr_val = pr_metrics.get(metric)
         if pr_val is None:
             # Metric in floor set but missing from PR metrics → cannot verify.
@@ -629,7 +662,14 @@ def main(argv: List[str]) -> int:
     floor_path = _arg_or_env(args, "--floor-scores", "EVOLUTION_FLOOR_SCORES")
     if not floor_path:
         floor_path = str(Path.home() / ".hermes" / "evolution" / "floor_scores.json")
-    floor_scores = _load_json_file(floor_path) if Path(floor_path).exists() else None
+    # A missing sidecar is the documented opt-out (#1809). A sidecar that
+    # EXISTS but cannot be parsed is not an opt-out — it is a floor check we
+    # were asked to run and cannot, so it must fail CLOSED (#520).
+    floor_scores: Optional[Any] = None
+    if Path(floor_path).exists():
+        floor_scores = _load_json_file(floor_path)
+        if floor_scores is None:
+            floor_scores = FLOOR_SCORES_UNREADABLE
     pr_metrics_path = _arg_or_env(args, "--pr-metrics", "EVOLUTION_PR_METRICS")
     pr_metrics = _load_json_file(pr_metrics_path) if pr_metrics_path else None
 
