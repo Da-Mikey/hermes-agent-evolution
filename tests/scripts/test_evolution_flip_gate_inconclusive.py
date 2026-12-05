@@ -97,9 +97,13 @@ class TestRefusalIsNotARegression:
         assert table.ids_in(MISSING_AFTER) == []
 
     def test_refusal_does_not_block_the_verdict(self):
+        # A scored probe rides alongside the refusal on purpose (#508): a table
+        # where the refusal is the ONLY probe compares nothing and is now
+        # NO_DATA by design. This test is about #287 — a refusal must not be
+        # scored as a P->F — so the clean held probe keeps the table non-vacuous.
         table = compare_runs(
-            {"p": {"passed": True}},
-            {"p": {"inconclusive": True}, "other": {"passed": True}},
+            {"p": {"passed": True}, "clean": {"passed": True}},
+            {"p": {"inconclusive": True}, "clean": {"passed": True}},
         )
         verdict = flip_verdict(table)
         assert verdict.verdict == PROMOTE
@@ -151,9 +155,14 @@ class TestMergeGateIntegration:
     """(c) The consumer: no P->F, no phantom missing probe, no block."""
 
     def test_check_flip_gate_returns_no_violation_for_a_refusal(self):
+        # A held probe beside the refusal (#508): the refusal alone is a
+        # NO_DATA table now, and this test is about #287's "no P->F" rule.
         violations = check_flip_gate(
-            {"live-ollama-inventory": {"passed": True}},
-            {"live-ollama-inventory": {"inconclusive": True}},
+            {"live-ollama-inventory": {"passed": True}, "clean": {"passed": True}},
+            {
+                "live-ollama-inventory": {"inconclusive": True},
+                "clean": {"passed": True},
+            },
         )
         assert violations == []
 
@@ -176,7 +185,12 @@ class TestReportingSurfaces:
         assert table.to_dict()["cells"]["p"] == INCONCLUSIVE
 
     def test_verdict_dict_carries_the_list(self):
-        table = compare_runs({"p": {"passed": True}}, {"p": {"inconclusive": True}})
+        # The extra held probe keeps the comparison non-vacuous (#508); the
+        # payload assertion is still about carrying the inconclusive list (#287).
+        table = compare_runs(
+            {"p": {"passed": True}, "clean": {"passed": True}},
+            {"p": {"inconclusive": True}, "clean": {"passed": True}},
+        )
         payload = flip_verdict(table).to_dict()
         assert payload["inconclusive"] == ["p"]
         assert payload["verdict"] == PROMOTE

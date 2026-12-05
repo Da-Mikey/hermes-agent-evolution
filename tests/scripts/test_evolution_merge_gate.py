@@ -387,6 +387,24 @@ class TestCheckFlipGate:
         )
         assert "FLIP_GATE_BLOCK" in v[0]
 
+    def test_empty_probe_tables_fail_closed(self):
+        """#508: files that load as {} measured nothing — named NO_DATA block."""
+        v = check_flip_gate({}, {})
+        assert len(v) == 1
+        assert v[0].startswith("FLIP_GATE_NO_DATA")
+
+    def test_one_sided_probe_table_fails_closed(self):
+        """#508: {} vs one probe has only missing-before cells — no comparison."""
+        v = check_flip_gate({}, {"fmt-tool-restraint": False})
+        assert len(v) == 1
+        assert v[0].startswith("FLIP_GATE_NO_DATA")
+        assert "no comparable probes" in v[0]
+
+    def test_override_cannot_waive_no_data(self):
+        """An override cannot supply the missing measurement."""
+        v = check_flip_gate({}, {}, override_reason="ship it anyway")
+        assert v[0].startswith("FLIP_GATE_NO_DATA")
+
 
 class TestFlipGateWiringInQualityGate:
     """Verify check_merge_policy_with_quality wires the flip gate correctly."""
@@ -428,6 +446,26 @@ class TestFlipGateWiringInQualityGate:
         files = [_f("scripts/foo.py", 30, 5)]
         v = check_merge_policy_with_quality(
             files, flip_gate_results={"before": None, "after": None}
+        )
+        assert any("FLIP_GATE_NO_DATA" in x for x in v)
+
+    def test_empty_probe_tables_fail_closed(self):
+        """#508: probe files that exist but loaded as {} must block the merge."""
+        files = [_f("scripts/foo.py", 30, 5)]
+        v = check_merge_policy_with_quality(
+            files, flip_gate_results={"before": {}, "after": {}}
+        )
+        assert any("FLIP_GATE_NO_DATA" in x for x in v)
+
+    def test_all_inconclusive_probes_fail_closed(self):
+        """#508: zero scored probes is unverifiable, not verified."""
+        files = [_f("scripts/foo.py", 30, 5)]
+        v = check_merge_policy_with_quality(
+            files,
+            flip_gate_results={
+                "before": {"p": {"inconclusive": True}},
+                "after": {"p": {"inconclusive": True}},
+            },
         )
         assert any("FLIP_GATE_NO_DATA" in x for x in v)
 

@@ -162,6 +162,36 @@ def test_diff_pins_modified():
     assert diff.removed == []
 
 
+def test_diff_pins_tool_filter_ignores_filtered_out_pins():
+    """#462: a pinned tool the cache can never contain is not a removal.
+
+    The live path pins every listed tool, but the schema cache only stores the
+    registered (filtered) subset. Comparing without the filter reports the
+    omitted tools as removed on every lazy start.
+    """
+    pinned = {"tool1": "hash1", "tool2": "hash2"}
+    current = {"tool1": "hash1"}
+
+    diff = diff_pins(pinned, current, tool_filter=lambda name: name == "tool1")
+
+    assert not diff.has_changes
+    assert diff.removed == []
+    assert diff.unchanged == ["tool1"]
+
+
+def test_diff_pins_tool_filter_keeps_genuine_removals():
+    """#462: the filter must not hide a tool that really disappeared."""
+    pinned = {"tool1": "hash1", "tool2": "hash2", "tool3": "hash3"}
+    current = {"tool1": "hash1"}
+
+    diff = diff_pins(
+        pinned, current, tool_filter=lambda name: name in {"tool1", "tool2"}
+    )
+
+    assert diff.removed == ["tool2"]
+    assert "tool3" not in diff.removed
+
+
 def test_verify_tools_first_connection(temp_hermes_home):
     """First connection establishes pins with empty diff."""
     tools = [FakeMCPTool("tool1", "desc1", {"type": "object"})]

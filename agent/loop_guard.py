@@ -12,11 +12,12 @@ progress and keeps hammering the same tool:
 
 Mechanism (deliberately conservative — advisory, never blocking):
 inspect the most recent CONSECUTIVE assistant tool-call turns. If the SAME tool
-is used `repeat_threshold` times in a row, or its last `fail_threshold` results
-look like failures, return a one-time nudge string. The caller injects it as a
-user-role message (the codebase's mid-loop guidance pattern) telling the model
-to stop, re-check the goal, and change strategy. A real loop is broken; a rare
-false positive costs one advisory message.
+is used `repeat_threshold` times in a row without evidence of progress (a
+trailing failure, or identical arguments on every call), or its last
+`fail_threshold` results look like failures, return a one-time nudge string.
+The caller injects it as a user-role message (the codebase's mid-loop guidance
+pattern) telling the model to stop, re-check the goal, and change strategy. A
+real loop is broken; a rare false positive costs one advisory message.
 
 Tools are split into two categories for thresholding:
 - Mutating tools (terminal, write_file, patch, execute_code, etc.) get LOWER
@@ -89,6 +90,12 @@ _SAFETY_GATE_RE = re.compile(r"tool execution blocked by safety gate:", re.IGNOR
 # than an envelope: enough for a tool's own one-line error, far too little for a
 # payload to be mistaken for a verdict.
 _CONTENT_FAILURE_HEAD_CHARS = 200
+# #485bac — the same positional rule for results that are neither an envelope
+# nor a content payload: a tool's own error message opens with its failure
+# wording, so only the head is scanned for markers. A diff, commit body or log
+# tail that merely QUOTES "failed" / "error:" / "timeout" is not a verdict on
+# the call.
+_FAILURE_SCAN_HEAD_CHARS = 200
 
 # Failure classes (from tool_diagnostics) that are DETERMINISTIC — a near-identical
 # retry reproduces them, so they must not be looped on (#231). Distinct from
@@ -494,8 +501,16 @@ def detect_test_iteration_loop(
     Scans the trailing terminal tool-call turns (allowing intervening
     non-terminal calls like patch/write_file) for a repeated test/lint command
     pattern. If a test-command family appears >= ``_TEST_LOOP_THRESHOLD`` times
-    with at least one failure among the results, returns a nudge string with
+    and the MOST RECENT run is still failing, returns a nudge string with
     test-scoping advice. Returns None when no test-iteration loop is found.
+
+    The gate is the latest result, not "a failure happened somewhere in the
+    turn" (#1328, issue 4f5ef4d2ad): a count is not a state check. Once any
+    run had failed, the old predicate re-fired for every later iteration even
+    after the failure was fixed and the suite went green — measured live
+    2026-12-03 as five consecutive nudges on a run whose last two results were
+    263 passed, then 564 passed, each telling the agent to stop running tests.
+    ``test_runs`` is built newest-first, so ``test_runs[0]`` is the latest.
     """
     test_runs: List[Tuple[str, bool]] = []
     i = len(messages) - 1
@@ -533,13 +548,16 @@ def detect_test_iteration_loop(
 
     if len(test_runs) < _TEST_LOOP_THRESHOLD:
         return None
-    if not any(failed for _cmd, failed in test_runs):
+    # State, not history: only fire while the LATEST result is still a failure.
+    # `any(failed ...)` kept nudging a green run for the rest of the turn.
+    if not test_runs[0][1]:
         return None
 
     count = len(test_runs)
     return (
         f"[loop-guard] SEMANTIC TEST LOOP: You have run a test/lint command "
-        f"{count} times in this turn, with at least one failure. This is a "
+        f"{count} times in this turn, and the most recent run is still "
+        f"failing. This is a "
         f"test-iteration loop (#1328). STOP re-running the full test suite. "
         f"Instead:\n"
         f"  1. Read the ACTUAL error message from the last failing run.\n"
@@ -920,8 +938,15 @@ def _looks_like_failure(content: Any, tool_name: Optional[str] = None) -> bool:
     # ``error``/``error_class``, never bare prose.
     if tool_name in _CONTENT_PAYLOAD_TOOLS:
         return _content_prose_is_failure(content)
-    low = content.lower()
-    if any(m in low for m in _FAILURE_MARKERS):
+    # #485bac — markers are read from the HEAD of the result, not from the whole
+    # payload. Scanning every byte scored a productive call as a failure whenever
+    # its OUTPUT happened to contain the word "failed" or "error:" — a diff of
+    # code that mentions timeouts, a commit body, a log tail. That inflated the
+    # guessed failure run everything below thresholds is computed from. An
+    # explicit exit code stays decisive wherever it appears: it is unambiguous
+    # in a way prose is not.
+    head = content.lstrip()[:_FAILURE_SCAN_HEAD_CHARS].lower()
+    if any(m in head for m in _FAILURE_MARKERS):
         return True
     return bool(_EXIT_CODE_RE.search(content))
 
@@ -1100,8 +1125,10 @@ def maybe_nudge(
     Trigger levels (each is lower for mutating tools than idempotent):
       1. Non-retryable failure class repeated twice (highest priority, #231)
       2. Generic failures >= fail_threshold
-      3. Same tool called >= repeat_threshold times in a row
-      4. Escalated interrupt at higher counts (#432)
+      3. Same tool called >= repeat_threshold times in a row AND stuck —
+         a trailing failure or identical arguments on every call (#485bac)
+      4. Escalated interrupt at higher counts — length alone, asking for proof
+         of progress rather than asserting none (#432)
       5. Same *arguments* repeated for short-circuit idempotent tools
          (search_files / web_search / web_extract) >= 4 times (#467)
       6. Last resort — cross-turn semantic loops that the consecutive-run
@@ -1323,15 +1350,31 @@ def maybe_nudge(
                 f"{exploration_hint}"
             )
 
-        return (
-            f"[loop-guard] You have called `{tool}` ({cat_label}) {count} times "
-            f"in a row without resolving the task.{score_line} Pause and re-read "
-            f"the goal: what concrete progress have these calls made? Check your "
-            f"plan/success criterion, then either change strategy, move to the "
-            f"next step, or report the blocker. Avoid another near-identical "
-            f"`{tool}` call."
-            f"{exploration_hint}"
+        # #485bac — the advisory below ASSERTS "without resolving the task", so
+        # it may not be inferred from run LENGTH. Four SUCCESSFUL `terminal`
+        # calls with four different commands (lint -> format -> git add ->
+        # commit) are progress, not a spiral. Measured over
+        # 2026-10-29T00:00Z-2026-10-30T00:01Z: of 92 interrupts parsed against
+        # their preceding tool runs, 31 were provably productive (4 successes,
+        # >=3 distinct argument sets) and ZERO were identical-argument loops.
+        # Require evidence of being stuck: a trailing failure, or EVERY call
+        # carrying the same arguments — the rule the #467 short-circuit branch
+        # above already applies. Length alone still escalates above, where the
+        # wording asks the agent to PROVE progress instead of asserting none.
+        _arg_hashes = [r[3] for r in same if r[3] is not None]
+        _identical_args = (
+            len(_arg_hashes) == count and len(set(_arg_hashes)) == 1
         )
+        if consec_fail or _identical_args:
+            return (
+                f"[loop-guard] You have called `{tool}` ({cat_label}) {count} times "
+                f"in a row without resolving the task.{score_line} Pause and re-read "
+                f"the goal: what concrete progress have these calls made? Check your "
+                f"plan/success criterion, then either change strategy, move to the "
+                f"next step, or report the blocker. Avoid another near-identical "
+                f"`{tool}` call."
+                f"{exploration_hint}"
+            )
 
     # Nothing tool-specific fired — fall back to the cross-turn semantic checks.
     return _semantic_loop_nudge(messages)

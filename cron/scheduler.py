@@ -4682,6 +4682,31 @@ def _launch_external_cron_worker(job: dict) -> bool:
     )
 
 
+def _register_config_shell_hooks() -> None:
+    """Register declarative shell hooks from the CURRENT scope's config.
+
+    Config-owned shell hooks (skills-write boundary, protected-data interlock,
+    turn-state gate) are registered by CLI startup and gateway startup only.
+    The restart-safe external cron worker is a bare ``python -m cron.scheduler
+    --external-worker-file`` entry: it runs ``discover_plugins()`` but never runs
+    that startup, so its hook registry held plugin callbacks and ZERO shell hooks
+    — every ``pre_tool_call`` shell hook was silently absent for cron sessions,
+    with no log line to show it. Register them here so a cron session is governed
+    by the same hooks as every other session class.
+
+    ``accept_hooks=False`` lets ``register_from_config`` resolve consent from the
+    stored allowlist / env / config (the worker has no TTY); a hook that is not
+    allowlisted is logged and skipped, exactly as at gateway startup. Never raises.
+    """
+    try:
+        from hermes_cli.config import load_config
+        from agent.shell_hooks import register_from_config
+
+        register_from_config(load_config(), accept_hooks=False)
+    except Exception:
+        logger.debug("cron external worker: shell-hook registration skipped", exc_info=True)
+
+
 def _run_external_worker_payload(payload_path: Path, ack_path: Path) -> bool:
     """Adopt and execute one gateway-dispatched cron payload.
 
@@ -4760,6 +4785,8 @@ def _run_external_worker_payload(payload_path: Path, ack_path: Path) -> bool:
                 return False
             old_external_execution = os.environ.get("_HERMES_CRON_EXTERNAL_WORKER")
             os.environ["_HERMES_CRON_EXTERNAL_WORKER"] = execution_id
+            # AFTER the profile home override above, so hooks come from the scope this run executes in.
+            _register_config_shell_hooks()
             try:
                 return run_one_job(job, adapters=None, loop=None, verbose=False)
             finally:
