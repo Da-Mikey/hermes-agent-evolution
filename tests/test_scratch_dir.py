@@ -1,6 +1,7 @@
 """Scratch dir contract: TMPDIR/TMP/TEMP follow HERMES_HOME/cache/scratch unless the user set them."""
 
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -264,3 +265,31 @@ def test_prune_releases_git_worktree_registration_of_idle_entry(tmp_path):
     listing = subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=repo, capture_output=True,
                              text=True, stdin=subprocess.DEVNULL, check=True).stdout
     assert str(tree) not in listing and not tree.exists()
+
+
+def test_prune_spares_a_deleted_cwd_inside_a_live_entry_and_reaps_one_whose_entry_is_gone(tmp_path):
+    """A deleted cwd is an orphan only when its whole top-level entry is gone. A live entry's
+    job may delete its own working dir (a concurrent run's tmp_path under the shared root);
+    TERMing it from another run's sweep killed live work and recorded a false exit.
+
+    Backport of upstream 844a42a7d7, applied to this tree's pre-refactor reaper.
+    """
+    scratch = get_scratch_dir(tmp_path, prune=False)
+    live_sub, gone_sub = scratch / "live-lane" / "wt", scratch / "gone-lane" / "wt"
+    for path in (live_sub, gone_sub):
+        path.mkdir(parents=True)
+    (scratch / "live-lane" / "log").write_text("still writing", encoding="utf-8")
+    sleeper = [sys.executable, "-c", "import time; time.sleep(60)"]
+    spared = subprocess.Popen(sleeper, cwd=str(live_sub), stdin=subprocess.DEVNULL)
+    orphan = subprocess.Popen(sleeper, cwd=str(gone_sub), stdin=subprocess.DEVNULL)
+    shutil.rmtree(live_sub)          # deleted cwd, top-level entry live-lane still exists
+    shutil.rmtree(gone_sub.parent)   # deleted cwd, whole entry gone-lane removed
+    try:
+        assert prune_scratch_dir(scratch) == 0
+        assert orphan.wait(timeout=10) is not None   # whole entry gone -> reaped
+        assert spared.poll() is None                 # live entry -> spared
+    finally:
+        for proc in (spared, orphan):
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
