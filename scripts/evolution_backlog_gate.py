@@ -21,7 +21,11 @@ CLI (so a skill can call it from the terminal tool):
     evolution_backlog_gate.py check --cap 30   # override the cap
 
 Prints a one-line JSON summary on stdout either way:
-    {"open_features": 42, "cap": 25, "throttle": true}
+    {"open_features": 42, "cap": 25, "throttle": true, "repo": "owner/name"}
+
+``repo`` reports the repository actually counted, so a wrong/blank target is
+visible in the gate's own output instead of hidden behind a `0`.  It resolves
+from ``GITHUB_EVOLUTION_REPO``, falling back to ``DEFAULT_EVOLUTION_REPO``.
 
 Cap resolution: --cap arg > env EVOLUTION_FEATURE_BACKLOG_CAP > dynamic cap
 from metrics.jsonl > DEFAULT_CAP.  The dynamic cap shrinks when integration is
@@ -41,8 +45,24 @@ from typing import Any, Callable, Dict, List, Tuple
 
 DEFAULT_CAP = 25
 
-# Repo is resolved the same way the rest of the evolution tooling does.
-_REPO = "Lexus2016/hermes-agent-evolution"
+# Repo is resolved the same way the rest of the evolution tooling does:
+# GITHUB_EVOLUTION_REPO first, this constant only as the fallback (see
+# evolution_github_access.evolution_repo). Counting on the constant alone made
+# the gate read an empty upstream repo — 0 open features against a board of
+# 58 — so the throttle never fired (#526).
+DEFAULT_EVOLUTION_REPO = "Lexus2016/hermes-agent-evolution"
+
+
+def evolution_repo() -> str:
+    """Resolve the repository whose open backlog this gate counts.
+
+    The environment wins so an install working a fork counts *its own*
+    backlog; the constant is only a fallback for an unconfigured check-out.
+    Strip before testing, so an exported-but-blank var cannot produce
+    ``gh --repo ""`` and a silently empty count.
+    """
+    env = (os.environ.get("GITHUB_EVOLUTION_REPO") or "").strip()
+    return env or DEFAULT_EVOLUTION_REPO
 
 
 def _default_evolution_dir() -> Path:
@@ -195,7 +215,7 @@ def fetch_open_issues(
         "issue",
         "list",
         "--repo",
-        _REPO,
+        evolution_repo(),
         "--state",
         "open",
         "--limit",
@@ -224,10 +244,16 @@ def evaluate(
             "open_features": None,
             "cap": cap,
             "throttle": False,
+            "repo": evolution_repo(),
             "note": "gh unavailable; defaulting to no throttle",
         }
     n = count_open_features(issues)
-    return {"open_features": n, "cap": cap, "throttle": should_throttle(n, cap)}
+    return {
+        "open_features": n,
+        "cap": cap,
+        "throttle": should_throttle(n, cap),
+        "repo": evolution_repo(),
+    }
 
 
 def main(argv: List[str] | None = None) -> int:

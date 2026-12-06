@@ -211,3 +211,65 @@ class TestCLI:
         rc = gate.main(["check", "--cap", "25"])
         out = json.loads(capsys.readouterr().out)
         assert rc == 0 and out["throttle"] is False
+
+
+class TestRepoResolution:
+    """The gate must count the backlog of the repo this install actually uses.
+
+    Regression guard for #526: the repo was hardcoded, so a fork counted an
+    empty upstream repo (0 open features against a board of 58) and the
+    throttle never fired. No test asserted which repo was queried, which is
+    why the wrong constant survived every green run.
+    """
+
+    def _capture(self, monkeypatch, issues=()):
+        seen = {}
+
+        def run(cmd):
+            seen["cmd"] = cmd
+            return 0, json.dumps(list(issues))
+
+        monkeypatch.setattr(gate, "_default_runner", run)
+        return seen
+
+    @staticmethod
+    def _repo_arg(cmd):
+        return cmd[cmd.index("--repo") + 1]
+
+    def test_queries_repo_from_env(self, monkeypatch):
+        monkeypatch.setenv("GITHUB_EVOLUTION_REPO", "Da-Mikey/hermes-agent-evolution")
+        seen = self._capture(monkeypatch)
+        gate.evaluate(25)
+        assert self._repo_arg(seen["cmd"]) == "Da-Mikey/hermes-agent-evolution"
+
+    def test_falls_back_to_constant_when_env_absent(self, monkeypatch):
+        monkeypatch.delenv("GITHUB_EVOLUTION_REPO", raising=False)
+        seen = self._capture(monkeypatch)
+        gate.evaluate(25)
+        assert self._repo_arg(seen["cmd"]) == gate.DEFAULT_EVOLUTION_REPO
+
+    def test_falls_back_when_env_empty(self, monkeypatch):
+        # An exported-but-empty var must not produce `gh --repo ""`.
+        monkeypatch.setenv("GITHUB_EVOLUTION_REPO", "   ")
+        seen = self._capture(monkeypatch)
+        gate.evaluate(25)
+        assert self._repo_arg(seen["cmd"]) == gate.DEFAULT_EVOLUTION_REPO
+
+    def test_reports_resolved_repo_in_summary(self, monkeypatch):
+        monkeypatch.setenv("GITHUB_EVOLUTION_REPO", "Da-Mikey/hermes-agent-evolution")
+        self._capture(monkeypatch)
+        assert gate.evaluate(25)["repo"] == "Da-Mikey/hermes-agent-evolution"
+
+    def test_reports_repo_even_when_gh_fails(self, monkeypatch):
+        monkeypatch.setenv("GITHUB_EVOLUTION_REPO", "Da-Mikey/hermes-agent-evolution")
+        monkeypatch.setattr(gate, "_default_runner", lambda cmd: (1, "boom"))
+        r = gate.evaluate(25)
+        assert r["throttle"] is False and r["repo"] == "Da-Mikey/hermes-agent-evolution"
+
+    def test_a_full_fork_backlog_throttles(self, monkeypatch):
+        """End to end: the fork's real condition (58 features, cap 25)."""
+        monkeypatch.setenv("GITHUB_EVOLUTION_REPO", "Da-Mikey/hermes-agent-evolution")
+        issues = [_issue(f"[FEATURE] {i}", ["proposal"]) for i in range(58)]
+        self._capture(monkeypatch, issues)
+        r = gate.evaluate(25)
+        assert r["open_features"] == 58 and r["throttle"] is True
