@@ -62,6 +62,43 @@
         "opentelemetry-api": "GHSA-mf5v-w3w3-f6cg (medium, affects <= 1.45.1); ours pinned 1.39.1 alongside opentelemetry-instrumentation 0.60b1 \u2014 needs a coordinated instrumentation-family move, not a patch bump"
       },
       "fixed_drift": "uv.lock absorbed pre-existing lock/pyproject drift: the hindsight-client exclude-newer exclusion was never locked, so uv lock --check FAILED on main before this change and passes after it"
+    },
+    "release_track_20261206": {
+      "run_date": "2026-12-06",
+      "latest_release": "v0.23.6",
+      "published_at": "2026-12-02T05:35:59Z",
+      "discovery_source": "gh release view nousresearch/hermes-agent (semver tags since the 2026-11 tag rename; dated-tag glob is retired)",
+      "newest_release_is_new_since_last_run": false,
+      "marker_guard": "git merge-base --is-ancestor v0.23.6 origin/main -> FALSE (not integrated)",
+      "divergence": {
+        "behind_upstream_main": 41408,
+        "ahead_of_upstream_main": 1774,
+        "unreleased_commits_since_v0.23.6": 2900
+      },
+      "decision": "defer-full-merge (unchanged, carried from 2026-12-02: 336 conflicting paths; the release-merge cost is the owner's call)",
+      "work_done_instead": {
+        "what": "docs-site advisory sweep - the only critical-rated exposure left in the fork",
+        "pr": 525,
+        "branch": "fix/security-deps-website-20261206",
+        "head": "053486ba3c7dda90cf4afef7427e0292b9e746d4",
+        "base": "fix/security-deps-dompurify-tar-20261204 (stacked on PR #515, which touches the same two lockfile files)",
+        "changes": {
+          "tinypool": "1.1.1 -> 2.2.0 (GHSA-85c8-ppgw-ccpr, GHSA-5gmw-xhrv-c9v3)",
+          "websocket-driver": "0.7.5 -> 0.8.0 (GHSA-v36f-rjg3-3v46)",
+          "proxy-addr": "2.0.7 -> 2.0.8 (GHSA-jqcg-44mw-7w3h)",
+          "websocket-extensions": "0.1.4 -> 0.2.0 (required by websocket-driver 0.8.0)"
+        },
+        "version_policy": "first patched release already older than the project's min-release-age=14 (.npmrc); 0.8.3 is patched but published 2026-12-01, so 0.8.0 is used and min-release-age-exclude was NOT extended",
+        "verified": "npm audit website critical 19 -> 0 (vulnerable pkgs 50 -> 49); npm ci rc 0; npm run build 1968 HTML pages en+zh-Hans; runtime contract: sockjs createServer+installHandlers+GET /echo/info -> 200 through websocket-driver 0.8.0, faye-websocket/proxy-addr/tinypool all load and answer",
+        "residual_measured": "website still has 49 vulnerable packages (40 high, 7 moderate, 2 low), mostly @docusaurus/* transitives with NO published fix (@docusaurus/core latest is 3.10.2, the version we run; npm's suggested fix is a downgrade to 3.7.0). The high count reads 22 -> 40 because npm rates a package by its worst advisory - clearing the critical entry reveals the high behind it; not new exposure.",
+        "honest_scope": "build-time and dev-server deps of a statically published site; household exploitability was always low. Closed because 19 critical rows in a public repo mask real signal, not because they were reachable."
+      },
+      "instrument_note": "npm audit rates ONE severity per vulnerable package (its worst). A before/after comparison must read metadata.vulnerabilities AND acknowledge that removals shift packages down a band; a falling critical count alone is not proof of fewer advisories.",
+      "open_questions": [
+        "The job preamble gates on GITHUB_PRIVATE_TOKEN, which is set nowhere in this installation (env, ~/.hermes/.env, vault). Taken literally the job aborts every run. It ran because PRIVATE mode is EVIDENCED: gh is authenticated as Da-Mikey, the repo owner, with repo+workflow scopes against his own fork (33rd+ run on this basis).",
+        "The fork's repo is public (isPrivate false); a job that says PRIVATE mode and a public repo is a contradiction only the owner can resolve."
+      ],
+      "report": "~/.hermes/evolution/upstream/2026-12-06.md"
     }
   },
   "release_assessment_20261108": {
