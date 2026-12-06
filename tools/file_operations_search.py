@@ -225,6 +225,72 @@ def _enrich_search_parse_error(
     return f"Search failed: {error}\n\nHint: {hint}"
 
 
+_UNREADABLE_PATH_MARKERS = (
+    "permission denied",
+    "permissiondenied",
+    "access is denied",
+    "os error 13",
+    "error 13",
+    "operation not permitted",
+)
+
+# A request ripgrep cannot honour at all. These must keep failing hard: the same
+# call can never succeed, and a zero-result answer would hide a broken pattern.
+_UNREQUESTABLE_MARKERS = (
+    "regex parse error",
+    "invalid regular expression",
+    "error parsing glob",
+    "invalid glob",
+    "unrecognized repeat operator",
+    "command not found",
+)
+
+
+def _is_unreadable_path_error(detail: str) -> bool:
+    """True when exit-2 diagnostics describe an unreadable PATH, not a bad request.
+
+    Exit 2 is ripgrep's blanket failure status and covers two unrelated inputs: a
+    request it cannot honour (malformed regex, bad glob, missing binary) and an
+    environment that resisted the walk (a directory it may not read). The second
+    still answers the question "did anything in the readable tree match?" — with a
+    caveat the caller can act on. Conflating them made one unreadable entry inside
+    a searched tree look like a broken tool: 72 of 118 ``search_files`` failures in
+    one week were this single condition, and the model was told not to retry.
+    """
+    lowered = (detail or "").lower()
+    if not lowered:
+        return False
+    if any(marker in lowered for marker in _UNREQUESTABLE_MARKERS):
+        return False
+    return any(marker in lowered for marker in _UNREADABLE_PATH_MARKERS)
+
+
+def _count_unreadable_paths(detail: str) -> int:
+    """How many diagnostics lines name an unreadable path (0 when unstated)."""
+    count = 0
+    for line in (detail or "").splitlines():
+        lowered = line.lower()
+        if any(marker in lowered for marker in _UNREADABLE_PATH_MARKERS):
+            count += 1
+    return count
+
+
+def _unreadable_path_warning(detail: str, *, noun: str) -> str:
+    """Warning text for a zero-result answer over a partly unreadable tree."""
+    count = _count_unreadable_paths(detail)
+    scope = f"{count} path(s) under the root could not be read" if count else (
+        "some paths under the root could not be read")
+    warning = (
+        f"No {noun} found in the readable part of the tree. {scope} (permission denied), "
+        "so this is a RESULT WITH A CAVEAT, not a broken search: a narrow enough root, or an "
+        "explicitly privileged read, may surface what is hidden here."
+    )
+    detail = "\n".join((detail or "").strip().splitlines()[:6])[:800]
+    if detail:
+        warning += f" ripgrep reported:\n{detail}"
+    return warning
+
+
 def _parse_search_output(result, output_mode: str, limit: int, offset: int,
                          context: int, warning: Optional[str] = None,
                          pattern: str = "", file_glob: Optional[str] = None) -> SearchResult:
@@ -236,6 +302,14 @@ def _parse_search_output(result, output_mode: str, limit: int, offset: int,
     diagnostics, payload = _split_tool_diagnostics(stdout)
     if result.exit_code == 2 and not payload.strip():
         error_msg = diagnostics.strip() or result.stdout.strip() or "Search error"
+        if _is_unreadable_path_error(error_msg):
+            # Zero matches in the readable tree is the truthful answer; the unreadable
+            # paths are a caveat, not a failure of the request. Returning an error here
+            # stamped a whole class of honest searches `permission_denied` + non-retryable.
+            return SearchResult(
+                total_count=0,
+                warning=_unreadable_path_warning(error_msg, noun="match"),
+            )
         return SearchResult(
             error=_enrich_search_parse_error(error_msg, pattern, file_glob),
             total_count=0,
@@ -943,6 +1017,15 @@ class SearchMixin:
             # captures stderr on its own pipe (the shell transport cannot: its
             # stdout is the filename stream), so use it when it is there.
             detail = (result.stderr or "").strip()
+            # #497: exit 2 with NO readable payload is not automatically a broken
+            # request. When the diagnostics name unreadable paths, "no filename
+            # matched in the readable tree" is the true answer — fail only the
+            # requests ripgrep could never honour (bad glob, missing binary).
+            if result.exit_code == 2 and _is_unreadable_path_error(detail):
+                return SearchResult(
+                    files=[], total_count=0,
+                    warning=_unreadable_path_warning(detail, noun="file"),
+                )
             detail = "\n".join(detail.splitlines()[:6])[:800]
             if detail:
                 message = (f"File search failed while running ripgrep "
