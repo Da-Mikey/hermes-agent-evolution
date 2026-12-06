@@ -1,5 +1,7 @@
 """Tests for the fuzzy matching module."""
 
+import pytest
+
 from tools.fuzzy_match import IDENTICAL_STRINGS_ERROR, fuzzy_find_and_replace
 
 
@@ -583,6 +585,36 @@ class TestEscapeNormalizedNewString:
         assert err is None
         assert count == 1
         assert "return 2" in new
+
+    @pytest.mark.parametrize("original, old_string", [
+        (b"# Notes\r\n\r\nKeep the original\r\nsentence intact.\r\nEnd.\r\n",
+         "Keep the original\nsentence intact."),  # line_trimmed: LF old_string on CRLF lines
+    ])
+    def test_literal_backslashes_survive_absorbed_whitespace(self, tmp_path, monkeypatch,
+                                                            original, old_string):
+        """A tab or CR the match absorbed (a CRLF line ending) is no
+        evidence of escape drift: ``C:\\reports\\tmp`` must land verbatim (the real patch
+        tool wrote ``C:`` + line break + ``eports``).
+
+        Only the strategy this tree ships is exercised. Upstream's two further arms match
+        through its ``whitespace_collapsed`` strategy (upstream 353d5b8126), which this fork
+        does not carry; without it the tool correctly refuses those files, so asserting a
+        match there would test a missing feature rather than this fix.
+        """
+        import json
+
+        from tools.file_tools import patch_tool
+
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+        target = tmp_path / "notes.md"
+        target.write_bytes(original)
+        new_string = "Use C:\\reports\\tmp for notes."
+        result = json.loads(patch_tool(mode="replace", path=str(target), old_string=old_string,
+                                       new_string=new_string))
+        assert result.get("success") is True, result
+        start = original.index(b"Keep")
+        end = original.index(b"intact.") + len(b"intact.")
+        assert target.read_bytes() == original[:start] + new_string.encode() + original[end:]
 
 
 class TestAmbiguousMatchEnrichment:
