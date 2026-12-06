@@ -118,6 +118,45 @@ else
     echo "evolution research web-gate: arXiv listing probe unavailable ($ARXIV_PROBE) — research must use the web_extract fallback"
 fi
 
+# --- GHSA advisories: certify COVERAGE, not the row count (#480) --------------
+#
+# ``gh api "/advisories?published=...&per_page=100"`` is newest-first and hard-caps
+# at 100 rows, so a dense publish window returns a sliver of the span asked for
+# while looking exactly like a healthy page — same row count, same shape, no
+# truncation marker. Measured 2026-12-01: a 24.8 h request covered 2.97 h; six
+# hours earlier the identical query covered 10 seconds. The sweep treats the cap as
+# truncation until the span proves otherwise and emits a sidecar naming its gaps.
+# INCOMPLETE is a reportable outcome; it is NOT a probe failure.
+ADVISORY_RAW_DIR="$RESEARCH_DIR/raw"
+ADVISORY_JSON="$ADVISORY_RAW_DIR/$DATE-advisories.json"
+ADVISORY_ERR="$ADVISORY_RAW_DIR/$DATE-advisories.error.txt"
+ADVISORY_SWEEP="$SCRIPT_DIR/evolution_advisory_sweep.py"
+
+if [ -f "$ADVISORY_SWEEP" ] && command -v "$PYBIN" >/dev/null 2>&1; then
+    mkdir -p "$ADVISORY_RAW_DIR"
+    if "$PYBIN" "$ADVISORY_SWEEP" \
+        --hours "${EVOLUTION_ADVISORY_HOURS:-24}" \
+        --out "$ADVISORY_JSON" \
+        >"$ADVISORY_RAW_DIR/.advisory.log" 2>&1; then
+        rm -f "$ADVISORY_ERR" 2>/dev/null
+        echo "evolution research web-gate: advisory sweep -> $ADVISORY_JSON"
+        cat "$ADVISORY_RAW_DIR/.advisory.log"
+    else
+        _rc=$?
+        rm -f "$ADVISORY_JSON" 2>/dev/null
+        {
+            echo "Advisory sweep FAILED for $DATE at $STAMP (exit $_rc)."
+            echo "Advisory coverage is UNKNOWN for this window — do NOT report the feed as swept."
+            echo "Fallback: query gh api /advisories by hand and state the span you actually covered."
+            echo "--- probe output ---"
+            cat "$ADVISORY_RAW_DIR/.advisory.log" 2>/dev/null
+        } >"$ADVISORY_ERR"
+        cat "$ADVISORY_ERR"
+    fi
+else
+    echo "evolution research web-gate: advisory sweep unavailable ($ADVISORY_SWEEP) — report advisory coverage as UNKNOWN."
+fi
+
 # Fall through to the standard write-access gate, which prints its own status
 # line(s) and the final {"wakeAgent": true|false} JSON.
 if [ -f "$SCRIPT_DIR/evolution_access_gate.sh" ]; then
