@@ -193,6 +193,26 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         self._rg_resolution_cache: Dict[str, str] = {}
         self._rg_modified_capability: Dict[str, Optional[str]] = {}
 
+    # #171a53383f - the local lifetime owner can die inside the READY->STARTED
+    # handshake, and local_process deliberately refuses to replay the window after the
+    # S dispatch byte: the workload may already be running, so a second run could
+    # double a mutating command's effect (#347). A FILE WRITE is the one operation that
+    # replay cannot hurt - every step it takes is a read probe or the atomic
+    # mktemp-and-mv, so running it twice lands the same bytes and leaves nothing else
+    # behind. The replay lives here because this layer is the only one that knows the
+    # operation is idempotent. Two runs on 2026-10-19 each lost a finished run's whole
+    # output to this window: terminal, delegate_task and finally write_file all refused.
+    _OWNER_DEATH_MARKERS = (
+        "Local process owner exited during dispatch",
+        "Local process owner exited during startup",
+    )
+
+    @classmethod
+    def _owner_died_in_handshake(cls, exc: BaseException) -> bool:
+        """True for the two messages local_process raises when its owner dies."""
+        return isinstance(exc, RuntimeError) and any(
+            marker in str(exc) for marker in cls._OWNER_DEATH_MARKERS)
+
     def _exec(self, command: str, cwd: str = None, timeout: int = None,
               stdin_data: str = None) -> ExecuteResult:
         """Run ``command`` on the backend. cwd: explicit arg → live ``env.cwd`` →
@@ -1368,6 +1388,23 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         return None, None
 
     def write_file(self, path: str, content: str, pre_content: Optional[str] = None) -> WriteResult:
+        """Write the file, replaying the whole operation once if the owner died.
+
+        Idempotent by construction - read probes plus an atomic temp-and-rename - so a
+        second attempt lands the same bytes. Bounded at one replay: a persistently dead
+        owner still raises the historical RuntimeError, exactly as it did before.
+        """
+        try:
+            return self._write_file_once(path, content, pre_content)
+        except RuntimeError as exc:
+            if not self._owner_died_in_handshake(exc):
+                raise
+            logger.warning(
+                "Local process owner died during a file write (%s); replaying the "
+                "write once with a fresh owner", exc)
+        return self._write_file_once(path, content, pre_content)
+
+    def _write_file_once(self, path: str, content: str, pre_content: Optional[str] = None) -> WriteResult:
         """Write content atomically, creating parent directories as needed.
 
         Order: deny list → lone-surrogate refusal → fail-closed syntax gate on the
