@@ -136,12 +136,20 @@ def _iter_filed_items(issues_document: dict) -> list[dict]:
         for item in value:
             if not isinstance(item, dict):
                 continue
-            if not item.get("number") or not item.get("title"):
+            # The container was renamed *and* its key renamed: the
+            # 2026-12-07 sidecar records ``issues_created[].actual_number``.
+            # ``issue`` is deliberately NOT an alias — ``commented_on`` carries
+            # ``issue`` + ``comment_url`` for issues we did NOT file.
+            number = item.get("number") or item.get("actual_number")
+            if not number or not item.get("title"):
                 continue
-            key = str(item.get("number"))
+            key = str(number)
             if key in seen:
                 continue
             seen.add(key)
+            # Normalise the alias so every downstream reader that keys on
+            # ``number`` keeps working across the rename.
+            item = {**item, "number": number}
             found.append(item)
     if found:
         return found
@@ -149,7 +157,13 @@ def _iter_filed_items(issues_document: dict) -> list[dict]:
     # Legacy shape: an old sidecar may record the issue under ``issue`` instead
     # of ``number``. Preserve #308's original read of ``filed[]`` for it.
     legacy: list[dict] = []
-    for item in issues_document.get("filed") or []:
+    filed_container = issues_document.get("filed")
+    if not isinstance(filed_container, list):
+        # Some sidecars record ``filed`` as a COUNT of issues filed, not a list
+        # (2026-12-07: ``"filed": 4``). Iterating it raised TypeError and killed
+        # the entire Phase-0 run; a count is not a container, so return empty.
+        return legacy
+    for item in filed_container:
         if isinstance(item, dict) and (item.get("number") or item.get("issue")):
             legacy.append(item)
     return legacy
