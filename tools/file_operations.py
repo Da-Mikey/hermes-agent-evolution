@@ -1448,7 +1448,20 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         content_bytes = content.encode("utf-8", "surrogateescape")
         write_result = self._atomic_write(path, content)
         if write_result.exit_code != 0:
-            return WriteResult(error=f"Failed to write file: {write_result.stdout}")
+            # #171a53383f: the atomic-write script reports a deliberate refusal on
+            # stdout and a shell-level failure on stderr. Interpolating stdout alone
+            # turned a real failure into "Failed to write file: " with no cause at
+            # all - a message the model cannot act on and CI cannot diagnose.
+            detail = " ".join(
+                part.strip()
+                for part in (write_result.stdout, write_result.stderr)
+                if part and part.strip()
+            )
+            if not detail:
+                detail = "the write script produced no output"
+            return WriteResult(
+                error=f"Failed to write file: {detail} (exit {write_result.exit_code})"
+            )
         content_verified, verify_error = self._verify_written_hash(path, content_bytes)
         if verify_error is not None:
             return verify_error
