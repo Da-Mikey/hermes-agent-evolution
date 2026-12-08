@@ -1162,16 +1162,33 @@ def check_dangerous_command(command: str, env_type: str,
                             has_host_access: bool = False) -> dict:
     """Detect a dangerous command and handle approval (pattern layer only). ``has_host_access``:
     a Docker sandbox that bind-mounts host paths must not skip approval.
-    Returns ``{"approved": True/False, "message": str or None, ...}``."""
+    Returns ``{"approved": True/False, "message": str or None, ...}``.
+
+    Public entry point for a plugin gating a command it runs elsewhere (the catalog's Tether
+    plugin calls it before running a flagged command on a paired device), so it reaches the SAME
+    verdict as the terminal tool's :func:`check_all_command_guards` for the same state: the
+    ``sudo -S`` password-guess floor runs here too, and an unattended deny context resolves from
+    its own mode without honouring a session grant. Upstream closed the same divergence in
+    e715f01abb; ``tests/tools/test_approval_plugin_gate_parity.py`` holds the line.
+    """
     if _should_skip_container_guards(env_type, has_host_access=has_host_access):
         return _user_deny_block(command) or _approved()
-    blocked = _floor_block(command)
+    blocked = _floor_block(command, sudo_guard=True)
     if blocked is not None:
         return blocked
-    if _yolo_active():
+    if _yolo_active() or approval_context._get_approval_mode() == "off":
         return _approved()
     if _command_matches_permanent_allowlist(command):
         return _approved()
+    approval_callback, is_cli, is_gateway, is_ask = _presence(approval_callback)
+    # Unattended contexts resolve BEFORE any session grant, exactly as in the combined guard:
+    # a grant made in an interactive session must never widen cron / single-query / unattended
+    # deny mode. Permanent allowlist entries still apply (``_unattended_deny`` honours them).
+    if not is_cli and not is_gateway and not is_ask:
+        for ctx in _unattended_contexts():
+            result = _unattended_deny(command, ctx)
+            if result is not None:
+                return result
     session_key = get_current_session_key()
     pending = _unapproved_findings(command, lambda key: is_approved(session_key, key))
     if pending is None:
