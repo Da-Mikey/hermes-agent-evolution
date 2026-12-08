@@ -1395,3 +1395,85 @@ class TestTimeoutProcessGroupKill:
         monkeypatch.setattr(bu_cli, "_kill_cli_process_group", lambda proc: None)
         with pytest.raises(subprocess.TimeoutExpired):
             bu_cli._run_cli_killing_process_group(["x"], "code", {}, 5)
+
+
+class TestPinnedCliVersionAndModel:
+    """Issue #403 — pin the CLI, record the version that ran, name the model every call."""
+
+    @staticmethod
+    def _isolate(monkeypatch, tmp_path):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+        monkeypatch.setattr("hermes_cli.config.read_raw_config",
+                            lambda: {"browser": {"backend": "browser-use"}})
+        monkeypatch.setattr(bu_cli, "_attach_vault_supervisor", lambda env, task_id: None)
+        monkeypatch.delenv("BROWSER_USE_LLM_MODEL", raising=False)
+        bu_cli._CLI_VERSION_CACHE.clear()
+
+    @staticmethod
+    def _version_cli(tmp_path, version):
+        """A fake CLI that answers ``--version``, reports the model env, then echoes on stdin."""
+        return _fake_cli(
+            tmp_path,
+            'if [ "$1" = "--version" ]; then echo "browser-use %s (browser-harness 0.1.13)"; exit 0; fi\n'
+            'cat > /dev/null\n'
+            'echo "model:$BROWSER_USE_LLM_MODEL"\n' % version,
+        )
+
+    def test_install_argv_carries_the_pin(self, tmp_path, monkeypatch):
+        home = tmp_path / "home"
+        bin_dir = home / "bin"
+        bin_dir.mkdir(parents=True)
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+        # install_cli verifies through _find_cli(), which tests/tools conftest pins to None.
+        monkeypatch.setattr(bu_cli, "_find_cli", bu_cli._find_cli_unpatched)
+        argv_file = tmp_path / "uv-argv"
+        uv = tmp_path / "uv"
+        uv.write_text(
+            "#!/bin/sh\n"
+            f'echo "$@" > {argv_file}\n'
+            'target="$UV_TOOL_BIN_DIR/browser-use"\n'
+            'echo "#!/bin/sh" > "$target"\n'
+            '/bin/chmod +x "$target"\n', encoding="utf-8")
+        uv.chmod(uv.stat().st_mode | stat.S_IXUSR)
+        import types as _types
+        fake = _types.ModuleType("hermes_cli.managed_uv")
+        fake.ensure_uv = lambda **kw: str(uv)
+        monkeypatch.setitem(sys.modules, "hermes_cli.managed_uv", fake)
+
+        ok, msg = bu_cli.install_cli()
+
+        assert ok is True, msg
+        assert f"browser-use=={bu_cli.BROWSER_USE_CLI_VERSION}" in argv_file.read_text()
+
+    def test_envelope_records_version_and_the_model_actually_passed(self, tmp_path, monkeypatch):
+        self._isolate(monkeypatch, tmp_path)
+        cli = self._version_cli(tmp_path, bu_cli.BROWSER_USE_CLI_VERSION)
+        monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
+
+        result = json.loads(bu_cli.browser_exec("print(1)"))
+
+        assert result["cli_version"] == bu_cli.BROWSER_USE_CLI_VERSION
+        assert result["model_used"] == bu_cli.BROWSER_USE_LLM_MODEL
+        # Proves the value reached the child process, not just the envelope.
+        assert f"model:{bu_cli.BROWSER_USE_LLM_MODEL}" in result["output"]
+        assert "[warn]" not in result["output"]
+
+    def test_version_drift_warns_once_and_still_returns_the_run(self, tmp_path, monkeypatch):
+        self._isolate(monkeypatch, tmp_path)
+        cli = self._version_cli(tmp_path, "0.13.8")
+        monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
+
+        result = json.loads(bu_cli.browser_exec("print(1)"))
+
+        assert result["success"] is True
+        assert result["cli_version"] == "0.13.8"
+        assert result["pinned_cli_version"] == bu_cli.BROWSER_USE_CLI_VERSION
+        assert result["output"].count("[warn]") == 1
+        assert "model:" in result["output"]
+
+    def test_version_probe_never_raises(self, tmp_path, monkeypatch):
+        cli = _fake_cli(tmp_path, "exit 3\n")
+        bu_cli._CLI_VERSION_CACHE.clear()
+
+        assert bu_cli._cli_version([cli]) is None
