@@ -620,11 +620,41 @@ def test_format_patterns_prompt_id_tiebreak():
 
 
 def test_format_patterns_prompt_respects_max_patterns():
-    pats = [_pattern(f"p{i}", evidence_count=i) for i in range(10)]
+    # Distinct (dimension, category) pairs, because each renders its own
+    # canonical template: identical guidance is emitted once, so a fixture of
+    # ten copies of one template cannot measure the cap.
+    pats = [
+        _pattern("p0", dimension="tool", category="network", tool="web_search"),
+        _pattern("p1", dimension="context", category="not_found", tool=None),
+        _pattern("p2", dimension="output", category="syntax_error", tool=None),
+        _pattern("p3", dimension="tool", category="permission", tool="terminal"),
+        _pattern("p4", dimension="tool", category="timeout", tool="terminal"),
+    ] + [_pattern(f"p{i}") for i in range(5, 10)]
     block = eb.format_patterns_prompt(
-        pats, valid_tool_names={"terminal"}, max_patterns=3
+        pats, valid_tool_names={"terminal", "web_search"}, max_patterns=3
     )
     assert block.count("\n- [") == 3
+
+
+def test_format_patterns_prompt_emits_each_guidance_once():
+    # A tool-agnostic template renders the same sentence for every
+    # tool-scoped cluster; spending the line budget on copies says one thing
+    # four times.
+    pats = [
+        _pattern(f"p{i}", evidence_count=10 - i) for i in range(4)
+    ] + [
+        _pattern(
+            "unique",
+            dimension="context",
+            category="not_found",
+            tool=None,
+            evidence_count=2,
+        )
+    ]
+    block = eb.format_patterns_prompt(pats, valid_tool_names={"terminal"})
+    rendered = [line for line in block.split("\n- [")[1:]]
+    assert len(rendered) == 2
+    assert len(set(line.split(" (evidence:")[0] for line in rendered)) == 2
 
 
 def test_format_patterns_prompt_respects_max_chars_on_line_boundary():

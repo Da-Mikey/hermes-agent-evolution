@@ -373,3 +373,82 @@ def test_main_prints_one_json_line(capsys):
     stats = json.loads(out)
     assert stats["patterns_written"] == 1
     assert "skipped" not in stats
+
+
+# ---------------------------------------------------------------------------
+# Tool-call evidence: a cleanly-ended session that still failed inside
+# ---------------------------------------------------------------------------
+
+def test_clean_session_with_unrecovered_tool_error_is_evidence():
+    """A session that ends well after failed tool calls still teaches.
+
+    The harvester judges a session by how it ENDED, so this is the shape a
+    healthy install produces: ``success: True``, ``confidence: low``, and a
+    measured ``unrecovered_errors`` count.  Gating on the session verdict
+    alone discarded every one of them — measured on a live install:
+    8,516 sessions, 15 qualifying failures, zero patterns ever written.
+    """
+    _seed_diverse(
+        3,
+        success=True,
+        confidence="low",
+        outcome_source="heuristic:clean_completion",
+        stats={
+            "tool_calls": 12,
+            "tool_errors": 3,
+            "unrecovered_errors": 2,
+            "iterations": 11,
+        },
+    )
+
+    stats = dist.run_distillation(now=NOW)
+
+    assert stats["evidence_entries"] == 3
+    assert stats["patterns_written"] == 1
+    patterns = eb.load_patterns()
+    assert len(patterns) == 1
+    assert patterns[0].evidence_count == 3
+
+
+def test_low_confidence_without_tool_error_is_not_evidence():
+    # Recovered errors and clean sessions stay out: only an unrecovered tool
+    # failure is a measured signal.
+    _seed_diverse(
+        3,
+        success=None,
+        confidence="low",
+        stats={"tool_calls": 4, "tool_errors": 1, "unrecovered_errors": 0},
+    )
+
+    stats = dist.run_distillation(now=NOW)
+
+    assert stats["evidence_entries"] == 0
+    assert stats["patterns_written"] == 0
+
+
+def test_unrecovered_tool_error_outside_window_is_not_evidence():
+    _seed_diverse(
+        3,
+        success=True,
+        confidence="low",
+        stats={"tool_calls": 4, "tool_errors": 1, "unrecovered_errors": 1},
+    )
+    # Seed them stale by writing entries far in the past instead.
+    for i in range(3):
+        eb.append_entry(
+            _entry(
+                session_id=f"old{i}",
+                ts=NOW - 200 * DAY,
+                success=True,
+                confidence="low",
+                stats={"tool_calls": 4, "tool_errors": 1, "unrecovered_errors": 1},
+            )
+        )
+
+    stats = dist.run_distillation(now=NOW)
+
+    # Only the three in-window sessions count.
+    assert stats["evidence_entries"] == 3
+    assert stats["patterns_written"] == 1
+    assert eb.load_patterns()[0].evidence_count == 3
+

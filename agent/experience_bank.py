@@ -840,6 +840,7 @@ def format_patterns_prompt(
         return ""
 
     lines = ["## Learned execution patterns"]
+    seen_guidance: set[str] = set()
     for p in ordered:
         if len(lines) > max(0, max_patterns):
             break
@@ -848,6 +849,12 @@ def format_patterns_prompt(
         guidance = _render_pattern_guidance(p, enabled_tools)
         if guidance is None:
             continue
+        # One sentence per lesson.  A tool-agnostic template renders the same
+        # advice for every tool-scoped cluster, and four copies of it would
+        # spend the whole budget saying one thing.
+        if guidance in seen_guidance:
+            continue
+        seen_guidance.add(guidance)
         lines.append(f"- [{p.dimension}] {guidance} (evidence: {p.evidence_count})")
 
     if len(lines) == 1:
