@@ -10,10 +10,20 @@ the single source of truth for the schema and storage layout) and rewrites
 Pipeline:
 
 1. **Evidence selection** — only the latest revision per session is eligible,
-   and only entries with ``success is False`` AND
-   ``confidence == "high"`` AND ``ts`` inside the 90-day evidence window
-   count as failure evidence.  Low-confidence heuristics and unknown
-   outcomes (``success is None``) never cluster.
+   and an entry counts as failure evidence when EITHER it carries a hard
+   verdict (``success is False`` AND ``confidence == "high"``) OR its own
+   stats record at least one tool call that errored and was never recovered.
+   ``ts`` must lie inside the 90-day evidence window.  Low-confidence
+   heuristics and unknown outcomes (``success is None``) never cluster on the
+   first signal alone — but a measured ``unrecovered_errors`` count is
+   evidence in its own right, because it counts what happened, not what the
+   harvester could attribute.
+   *Why the second signal exists:* sessions are judged on how they ENDED, so
+   a session that ends cleanly after twenty failing tool calls is
+   ``success: True``.  Measured on this install (2026-12-08): 8,516 harvested
+   sessions, 15 hard failures (11 of them unattributed), and 1,007 tool-level
+   diagnoses with an unrecovered error — every one of them discarded, so the
+   bank distilled zero patterns in its entire life.
 2. **Honest null** — entries with ``primary_dimension is None`` or
    ``failure_category is None`` are counted as ``unattributed`` and never
    become patterns.
@@ -179,6 +189,33 @@ def _latest_session_revisions(
     return [latest[session_id][1] for session_id in sorted(latest)]
 
 
+def _is_evidence(entry: ExperienceEntry) -> bool:
+    """Whether a session's latest revision may cluster into a pattern.
+
+    Two independent signals qualify a session:
+
+    * a hard verdict the harvester attributed confidently — ``success is
+      False`` and ``confidence == "high"``; or
+    * at least one tool call that errored and was never recovered, read from
+      ``stats['unrecovered_errors']``.
+
+    The second signal is a measured count, not an inference, so it does not
+    inherit the low attribution confidence of the diagnosis around it.  It is
+    also the ONLY signal a healthy long-lived install ever produces: the
+    harvester judges a session by how it ended, and a session that ends
+    cleanly after a dozen failed tool calls is ``success: True`` with
+    ``confidence: low``.
+    """
+    if entry.success is False and entry.confidence == "high":
+        return True
+    stats = entry.stats if isinstance(entry.stats, dict) else {}
+    try:
+        unrecovered = int(stats.get("unrecovered_errors", 0) or 0)
+    except (TypeError, ValueError):
+        return False
+    return unrecovered >= 1
+
+
 def _distill(now: float, stats: Dict[str, Any]) -> Dict[str, Any]:
     evidence_cutoff = now - EVIDENCE_WINDOW_DAYS * _SECONDS_PER_DAY
     stale_cutoff = now - STALE_PATTERN_DAYS * _SECONDS_PER_DAY
@@ -190,9 +227,7 @@ def _distill(now: float, stats: Dict[str, Any]) -> Dict[str, Any]:
     # 1. Evidence selection: only the latest revision of each session may
     # contribute. / Доказом може бути лише остання редакція кожної сесії.
     evidence = [
-        e
-        for e in latest_entries
-        if e.success is False and e.confidence == "high" and e.ts >= evidence_cutoff
+        e for e in latest_entries if e.ts >= evidence_cutoff and _is_evidence(e)
     ]
     stats["evidence_entries"] = len(evidence)
 
