@@ -165,6 +165,64 @@ def _cleanup_live_descendant(child):
         pass
 
 
+async def _wait_until_gone(child, timeout: float) -> None:
+    """Wait until ``child`` is no longer running, or is a zombie awaiting reaping.
+
+    ``is_running()`` and ``status()`` are two separate reads of ``/proc``, so a
+    child reaped between them makes ``status()`` raise ``NoSuchProcess``. A
+    vanished child is precisely what this loop waits for, so that race must end
+    the wait rather than fail it — otherwise the flake errors on its own pass
+    path and red-screens every unrelated PR.
+    """
+    import psutil
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while True:
+        try:
+            if not child.is_running() or child.status() == psutil.STATUS_ZOMBIE:
+                return
+        except psutil.NoSuchProcess:
+            return
+        assert loop.time() < deadline, "descendant did not exit before the deadline"
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        "already_gone",
+        "reaped_during_status",
+        "zombie",
+        "still_running",
+    ],
+)
+@pytest.mark.asyncio
+async def test_wait_until_gone_treats_a_vanished_child_as_done(state):
+    """The wait ends on NoSuchProcess instead of raising it: gone == the goal.
+
+    Deterministic proof of the fix — on the old inline loop the
+    ``reaped_during_status`` case raised ``NoSuchProcess`` out of the test.
+    """
+    from unittest.mock import Mock
+
+    import psutil
+
+    child = Mock(spec=["is_running", "status"])
+    child.is_running.return_value = state != "already_gone"
+    child.status.return_value = (
+        psutil.STATUS_ZOMBIE if state == "zombie" else psutil.STATUS_SLEEPING
+    )
+    if state == "reaped_during_status":
+        child.status.side_effect = psutil.NoSuchProcess(12345)
+
+    if state == "still_running":
+        with pytest.raises(AssertionError, match="did not exit"):
+            await _wait_until_gone(child, timeout=0.2)
+    else:
+        await _wait_until_gone(child, timeout=0.2)
+
+
 @pytest.mark.parametrize("state", [
     "absent", "exited", "zombie", "gone_during_status", "gone_during_kill",
     "live", "access_denied", "guard_denied",
@@ -228,10 +286,7 @@ async def test_cancelled_start_hard_kills_sigterm_ignoring_descendant(tmp_path: 
         with pytest.raises(asyncio.TimeoutError):
             await asyncio.wait_for(start, timeout=0.05)
 
-        deadline = asyncio.get_running_loop().time() + 15.0
-        while child.is_running() and child.status() != psutil.STATUS_ZOMBIE:
-            assert asyncio.get_running_loop().time() < deadline
-            await asyncio.sleep(0.01)
+        await _wait_until_gone(child, timeout=15.0)
         assert client.state == "error"
         assert client._proc is None
     finally:
