@@ -147,11 +147,11 @@ GUIDANCE_TEMPLATES: Dict[tuple[str, str], tuple[str, str]] = {
         "smaller batch, explicit timeout flag) instead of retrying the same invocation.",
     ),
     ("tool", "validation"): (
-        "`{tool}` rejected its arguments or the input it was given",
-        "When `{tool}` rejects a call, the fault is in what you passed it, not in "
-        "what came back: re-read the tool's parameter contract and check that the "
-        "input is text in the format it expects (a .docx, a notebook or a binary is "
-        "not), then fix the call instead of retrying it unchanged.",
+        "`{tool}` rejected the arguments or input it was given",
+        "When `{tool}` rejects a call the fault is in the arguments: check the "
+        "parameter contract and that the input is text in the expected format "
+        "(not a .docx, a notebook or a binary), then fix the call instead of "
+        "retrying it.",
     ),
     ("context", "not_found"): (
         "A referenced file path or resource does not exist",

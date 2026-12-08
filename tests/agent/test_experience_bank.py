@@ -867,7 +867,7 @@ def test_validation_template_names_the_tool_that_rejected_the_call():
     block = eb.format_patterns_prompt([p], valid_tool_names={"read_file"})
 
     assert "`read_file`" in block
-    assert "what you passed it" in block
+    assert "fault is in the arguments" in block
 
 
 def test_every_category_to_dimension_pair_with_a_template_is_reachable():
