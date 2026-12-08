@@ -6,6 +6,7 @@ import ntpath
 import os
 import platform
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -1024,7 +1025,18 @@ class LocalEnvironment(BaseEnvironment):
         # custom init files so nvm/asdf/pyenv land on PATH in the snapshot.
         if login:
             cmd_string = _prepend_shell_init(cmd_string, _resolve_shell_init_files())
-        args = [bash, *(["-l"] if login else []), "-c", cmd_string]
+        # A login shell also reads ~/.bash_logout on exit, and a failing logout
+        # file replaces the exit status: Ubuntu ships a guard that runs
+        # clear_console -q when SHLVL is 1, and that exits 1 without a tty - so
+        # an atomic write that LANDED was reported as exit 1 with no output at
+        # all (#171a53383f). Keep the profile that login exists to load, drop
+        # the logout path: exec a non-login shell, so the status that survives
+        # is the command itself.
+        if login:
+            args = [bash, "-l", "-c",
+                    "exec " + shlex.quote(bash) + " -c " + shlex.quote(cmd_string)]
+        else:
+            args = [bash, "-c", cmd_string]
         self._recover_cwd()
         spawn = subprocess.Popen if _IS_WINDOWS else spawn_owned_process
         proc = spawn(
