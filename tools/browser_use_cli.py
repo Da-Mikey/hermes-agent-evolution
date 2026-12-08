@@ -302,7 +302,7 @@ def _cli_version(cmd: List[str]) -> Optional[str]:
         return _CLI_VERSION_CACHE[key]
     version = None
     try:
-        proc = subprocess.run([*cmd, "--version"], capture_output=True, text=True,
+        proc = subprocess.run([*cmd, "--version"], capture_output=True, text=True,  # windows-footgun: ok
                               encoding="utf-8", errors="replace", timeout=15,
                               stdin=subprocess.DEVNULL, env=_base_subprocess_env())
         match = re.search(r"\b(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.]+)?)\b",
@@ -341,7 +341,7 @@ def install_cli(timeout_s: int = 600) -> Tuple[bool, str]:
         logger.debug("Could not prepare %s: %s", bin_dir, e)
 
     try:
-        result = subprocess.run([uv_bin, "tool", "install", _PINNED_INSTALL_SPEC], capture_output=True, text=True,
+        result = subprocess.run([uv_bin, "tool", "install", _PINNED_INSTALL_SPEC], capture_output=True, text=True,  # windows-footgun: ok
                                 encoding="utf-8", errors="replace", env=env, timeout=timeout_s,
                                 stdin=subprocess.DEVNULL)
 
