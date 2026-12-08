@@ -71,7 +71,7 @@ def test_diverse_failures_become_pattern():
     patterns = eb.load_patterns()
     assert len(patterns) == 1
     p = patterns[0]
-    assert p.id == eb.pattern_id("tool", "network", "web_search")
+    assert p.id == eb.pattern_id("tool", "network")
     assert p.dimension == "tool" and p.category == "network"
     assert p.tool == "web_search"
     assert p.evidence_count == 3
@@ -202,7 +202,7 @@ def test_tool_less_template_produces_tool_less_pattern():
 # ---------------------------------------------------------------------------
 
 def test_merge_preserves_first_seen_and_refreshes_rest():
-    pid = eb.pattern_id("tool", "network", "web_search")
+    pid = eb.pattern_id("tool", "network")
     eb.save_patterns(
         [
             ExperiencePattern(
@@ -518,5 +518,89 @@ def test_retiring_one_lesson_leaves_the_others():
     assert remaining == [eb.pattern_id("context", "not_found", None)]
     assert stats["patterns_retired"] == 1
     assert stats["patterns_written"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Aggregation: one lesson per (dimension, category), never one per tool
+# ---------------------------------------------------------------------------
+
+def test_two_tools_sharing_a_category_aggregate_into_one_pattern():
+    """The guidance is keyed on the pair, so a per-tool split only repeats it."""
+    for i in range(3):
+        eb.append_entry(
+            _entry(
+                session_id=f"rf{i}",
+                ts=NOW - (i + 1) * DAY,
+                primary_dimension="context",
+                failure_category="not_found",
+                tool="read_file",
+            )
+        )
+        eb.append_entry(
+            _entry(
+                session_id=f"sf{i}",
+                ts=NOW - (i + 1) * DAY,
+                primary_dimension="context",
+                failure_category="not_found",
+                tool="search_files",
+            )
+        )
+
+    stats = dist.run_distillation(now=NOW)
+
+    assert stats["patterns_written"] == 1
+    (p,) = eb.load_patterns()
+    assert p.id == eb.pattern_id("context", "not_found")
+    assert p.dimension == "context" and p.category == "not_found"
+    assert p.evidence_count == 6
+    # Tie on count: the alphabetically first tool keeps the file byte-stable.
+    assert p.tool == "read_file"
+
+
+def test_old_per_tool_pattern_is_superseded_not_duplicated():
+    """A stored tool-suffixed id must not survive beside its aggregate."""
+    old_id = eb.pattern_id("context", "not_found", "read_file")
+    eb.save_patterns(
+        [
+            ExperiencePattern(
+                id=old_id,
+                dimension="context",
+                category="not_found",
+                tool="read_file",
+                trigger="old trigger",
+                guidance="old guidance",
+                evidence_count=9,
+                first_seen=NOW - 5 * DAY,
+                last_seen=NOW - 2 * DAY,
+            )
+        ]
+    )
+    _seed_diverse(
+        3,
+        primary_dimension="context",
+        failure_category="not_found",
+        tool="read_file",
+    )
+
+    stats = dist.run_distillation(now=NOW)
+
+    assert [p.id for p in eb.load_patterns()] == [eb.pattern_id("context", "not_found")]
+    assert stats["patterns_written"] == 1
+
+
+def test_retirement_recorded_against_the_old_id_still_silences_the_lesson():
+    """A verdict written before aggregation must keep its effect."""
+    _seed_diverse(
+        3,
+        primary_dimension="context",
+        failure_category="not_found",
+        tool="read_file",
+    )
+    _write_retired([eb.pattern_id("context", "not_found", "read_file")])
+
+    stats = dist.run_distillation(now=NOW)
+
+    assert eb.load_patterns() == []
+    assert stats["patterns_retired"] == 1
 
 
