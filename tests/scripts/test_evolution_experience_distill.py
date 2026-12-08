@@ -452,3 +452,71 @@ def test_unrecovered_tool_error_outside_window_is_not_evidence():
     assert stats["patterns_written"] == 1
     assert eb.load_patterns()[0].evidence_count == 3
 
+
+# ---------------------------------------------------------------------------
+# Retirement (the feedback loop's verdict)
+# ---------------------------------------------------------------------------
+
+def _write_retired(payload) -> None:
+    import json as _json
+
+    path = eb.patterns_path().parent / "retired.json"
+    path.write_text(_json.dumps(payload), encoding="utf-8")
+
+
+def test_retired_lesson_is_not_emitted():
+    _seed_diverse(3)
+    _write_retired([eb.pattern_id("tool", "network", "web_search")])
+
+    stats = dist.run_distillation(now=NOW)
+
+    assert stats["patterns_retired"] == 1
+    assert stats["patterns_written"] == 0
+    assert eb.load_patterns() == []
+
+
+def test_missing_retired_file_retires_nothing():
+    _seed_diverse(3)
+    stats = dist.run_distillation(now=NOW)
+    assert stats["patterns_retired"] == 0
+    assert stats["patterns_written"] == 1
+
+
+def test_malformed_retired_file_retires_nothing():
+    # A feedback loop that cannot speak must never silence the bank.
+    _seed_diverse(3)
+    _write_retired("{not json")
+    stats = dist.run_distillation(now=NOW)
+    assert stats["patterns_retired"] == 0
+    assert stats["patterns_written"] == 1
+
+
+def test_retired_dict_form_is_honoured():
+    _seed_diverse(3)
+    _write_retired({"retired": [eb.pattern_id("tool", "network", "web_search")]})
+    stats = dist.run_distillation(now=NOW)
+    assert stats["patterns_written"] == 0
+
+
+def test_retiring_one_lesson_leaves_the_others():
+    for i in range(3):
+        eb.append_entry(_entry(session_id=f"net{i}", ts=NOW - (i + 1) * DAY))
+        eb.append_entry(
+            _entry(
+                session_id=f"ctx{i}",
+                ts=NOW - (i + 1) * DAY,
+                primary_dimension="context",
+                failure_category="not_found",
+                tool=None,
+            )
+        )
+    _write_retired([eb.pattern_id("tool", "network", "web_search")])
+
+    stats = dist.run_distillation(now=NOW)
+
+    remaining = [p.id for p in eb.load_patterns()]
+    assert remaining == [eb.pattern_id("context", "not_found", None)]
+    assert stats["patterns_retired"] == 1
+    assert stats["patterns_written"] == 1
+
+

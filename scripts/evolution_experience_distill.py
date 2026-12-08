@@ -40,6 +40,11 @@ Pipeline:
    supporting evidence newer than 30 days are dropped.
 6. **Compaction** — ``entries.jsonl`` is atomically rewritten keeping only
    entries inside the 90-day window, bounding unbounded growth.
+7. **Retirement** — ids listed in ``retired.json`` (written by the feedback
+   loop, ``scripts/experience_ledger.py``, once a lesson has been shown long
+   enough to prove it did not move its failure rate) are never emitted.
+   Evidence proves the failure happens; it does not prove the sentence about
+   it worked.  A missing or malformed file retires nothing.
 
 Concurrency: the shared cross-platform ``.experience.lock`` serializes both
 harvest and standalone distillation; a locked run returns immediately with
@@ -68,6 +73,7 @@ from agent.experience_bank import (
     iter_entries,
     load_patterns,
     pattern_id,
+    patterns_path,
     save_patterns,
 )
 #: How far back failure evidence may reach, relative to ``now``.
@@ -149,6 +155,7 @@ def _empty_stats() -> Dict[str, Any]:
         "clusters": 0,
         "patterns_written": 0,
         "patterns_dropped": 0,
+        "patterns_retired": 0,
         "unattributed": 0,
         "no_template": 0,
         "entries_pruned": 0,
@@ -214,6 +221,30 @@ def _is_evidence(entry: ExperienceEntry) -> bool:
     except (TypeError, ValueError):
         return False
     return unrecovered >= 1
+
+
+def _retired_ids() -> set[str]:
+    """Pattern ids the feedback loop has retired.
+
+    ``<bank>/retired.json`` is written by ``scripts/experience_ledger.py``
+    once a lesson has been shown for long enough to prove it did not move its
+    failure rate.  Absent, unreadable or malformed: nothing is retired — a
+    feedback loop that cannot speak must never silently silence the bank.
+    """
+    path = patterns_path().parent / "retired.json"
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except FileNotFoundError:
+        return set()
+    except (OSError, ValueError) as exc:
+        print(f"[evolution-distill] could not read {path}: {exc}", file=sys.stderr)
+        return set()
+    if isinstance(raw, dict):
+        raw = raw.get("retired", [])
+    if not isinstance(raw, list):
+        return set()
+    return {str(item) for item in raw if isinstance(item, (str, int))}
 
 
 def _distill(now: float, stats: Dict[str, Any]) -> Dict[str, Any]:
@@ -294,6 +325,14 @@ def _distill(now: float, stats: Dict[str, Any]) -> Dict[str, Any]:
             merged[pid] = pattern
         else:
             stats["patterns_dropped"] += 1
+
+    # 5c. Honest retirement: a lesson the feedback loop retired stays retired
+    # even though its evidence still clusters.  Evidence proves the failure
+    # happens; it does not prove the sentence about it worked.
+    retired = _retired_ids()
+    for pid in [pid for pid in merged if pid in retired]:
+        del merged[pid]
+        stats["patterns_retired"] += 1
 
     # Stable-diff friendly file: sort by pattern id.
     final = [merged[pid] for pid in sorted(merged)]
