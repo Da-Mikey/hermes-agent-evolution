@@ -28,9 +28,13 @@ Pipeline:
    ``failure_category is None`` are counted as ``unattributed`` and never
    become patterns.
 3. **Clustering** — group evidence by ``(primary_dimension,
-   failure_category, tool)``.  A cluster becomes a pattern only with
-   >= 3 entries from >= 3 DISTINCT sessions (evidence diversity: one broken
-   cron job repeating must not mint a "global" pattern).
+   failure_category)``, never by tool: the guidance is keyed on the pair
+   alone, so a per-tool split prints one sentence many times and spends the
+   whole prompt budget on it.  The cluster's dominant tool (most members,
+   ties alphabetical) is kept as a representative.  A cluster becomes a
+   pattern only with >= 3 entries from >= 3 DISTINCT sessions (evidence
+   diversity: one broken cron job repeating must not mint a "global"
+   pattern).
 4. **Guidance templates** — only ``(dimension, category)`` pairs with a
    specific, action-oriented template in :data:`GUIDANCE_TEMPLATES` produce
    patterns; anything else is counted ``no_template``.  Never fall back to
@@ -61,6 +65,7 @@ import os
 import sys
 import tempfile
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -209,9 +214,10 @@ def _is_evidence(entry: ExperienceEntry) -> bool:
     The second signal is a measured count, not an inference, so it does not
     inherit the low attribution confidence of the diagnosis around it.  It is
     also the ONLY signal a healthy long-lived install ever produces: the
-    harvester judges a session by how it ended, and a session that ends
-    cleanly after a dozen failed tool calls is ``success: True`` with
-    ``confidence: low``.
+    harvester judges a session by how it ended, so a session that ends
+    cleanly after a dozen failed tool calls is ``success: None`` (unknown)
+    with ``confidence: low`` — a verdict about the ending, never about how
+    much of the middle failed.
     """
     if entry.success is False and entry.confidence == "high":
         return True
@@ -247,6 +253,18 @@ def _retired_ids() -> set[str]:
     return {str(item) for item in raw if isinstance(item, (str, int))}
 
 
+def _is_retired(pid: str, retired: set) -> bool:
+    """Whether *pid* is retired, tolerating the pre-aggregation id shape.
+
+    Ids used to carry a tool suffix (``context-not_found-read_file``); a
+    verdict recorded against one of those must still silence the lesson once
+    the same evidence is clustered as ``context-not_found``.
+    """
+    if pid in retired:
+        return True
+    return any(str(item).startswith(pid + "-") for item in retired)
+
+
 def _distill(now: float, stats: Dict[str, Any]) -> Dict[str, Any]:
     evidence_cutoff = now - EVIDENCE_WINDOW_DAYS * _SECONDS_PER_DAY
     stale_cutoff = now - STALE_PATTERN_DAYS * _SECONDS_PER_DAY
@@ -270,10 +288,13 @@ def _distill(now: float, stats: Dict[str, Any]) -> Dict[str, Any]:
         else:
             attributable.append(e)
 
-    # 3. Cluster by (dimension, category, tool); tool may be None.
-    groups: Dict[Tuple[str, str, Optional[str]], List[ExperienceEntry]] = {}
+    # 3. Cluster by (dimension, category) — deliberately NOT by tool.
+    # The guidance template is keyed on the pair alone, so splitting per tool
+    # printed the same sentence once per tool name and spent the whole prompt
+    # budget on a single lesson: 31 stored patterns carried 8 sentences.
+    groups: Dict[Tuple[str, str], List[ExperienceEntry]] = {}
     for e in attributable:
-        key = (e.primary_dimension or "", e.failure_category or "", e.tool)
+        key = (e.primary_dimension or "", e.failure_category or "")
         groups.setdefault(key, []).append(e)
     stats["clusters"] = len(groups)
 
@@ -281,8 +302,8 @@ def _distill(now: float, stats: Dict[str, Any]) -> Dict[str, Any]:
     merged: Dict[str, ExperiencePattern] = {}
 
     # 4. Threshold + template gate; deterministic iteration order.
-    for (dimension, category, tool) in sorted(groups, key=lambda k: (k[0], k[1], k[2] or "")):
-        members = groups[(dimension, category, tool)]
+    for (dimension, category) in sorted(groups):
+        members = groups[(dimension, category)]
         distinct_sessions = {m.session_id for m in members}
         if (
             len(members) < MIN_EVIDENCE_ENTRIES
@@ -293,6 +314,10 @@ def _distill(now: float, stats: Dict[str, Any]) -> Dict[str, Any]:
         if template is None:
             stats["no_template"] += 1
             continue
+        # The dominant tool represents the cluster: most members, ties broken
+        # alphabetically so the id and file stay byte-stable across runs.
+        by_tool = Counter(m.tool for m in members if m.tool)
+        tool = min(by_tool, key=lambda name: (-by_tool[name], name)) if by_tool else None
         trigger = _fill(template[0], tool)
         guidance = _fill(template[1], tool)
         if trigger is None or guidance is None:
@@ -300,7 +325,7 @@ def _distill(now: float, stats: Dict[str, Any]) -> Dict[str, Any]:
             stats["no_template"] += 1
             continue
 
-        pid = pattern_id(dimension, category, tool)
+        pid = pattern_id(dimension, category)
         first_seen = min(m.ts for m in members)
         last_seen = max(m.ts for m in members)
         prior = existing.get(pid)
@@ -317,9 +342,16 @@ def _distill(now: float, stats: Dict[str, Any]) -> Dict[str, Any]:
             last_seen=last_seen,
         )
 
-    # 5b. Keep still-fresh untouched patterns; drop stale ones.
+    # 5b. Keep still-fresh untouched patterns; drop stale ones.  An old
+    # per-tool id whose lesson is now aggregated is superseded, not kept
+    # alongside it — otherwise the migration would double every line.
+    aggregated = {(p.dimension, p.category): pid for pid, p in merged.items()}
     for pid, pattern in existing.items():
         if pid in merged:
+            continue
+        superseded = aggregated.get((pattern.dimension, pattern.category))
+        if superseded is not None:
+            stats["patterns_dropped"] += 1
             continue
         if pattern.last_seen >= stale_cutoff:
             merged[pid] = pattern
@@ -330,7 +362,7 @@ def _distill(now: float, stats: Dict[str, Any]) -> Dict[str, Any]:
     # even though its evidence still clusters.  Evidence proves the failure
     # happens; it does not prove the sentence about it worked.
     retired = _retired_ids()
-    for pid in [pid for pid in merged if pid in retired]:
+    for pid in [pid for pid in merged if _is_retired(pid, retired)]:
         del merged[pid]
         stats["patterns_retired"] += 1
 

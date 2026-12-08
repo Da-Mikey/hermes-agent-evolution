@@ -23,8 +23,15 @@ Design-review constraints honored here:
   ``tool``; a timeout with no trustworthy tool name remains honest-null.
 * **Controlled-vocabulary analysis.**  The ``analysis`` field is built
   exclusively from tool names (character-scrubbed), FailureCategory value
-  strings, and integer counts — raw user/model/tool text is NEVER copied
-  into an entry (anti-injection + anti-secret-leak).
+  strings, and integer counts — raw user/model/tool text never goes there
+  (anti-injection + anti-secret-leak).
+* **One masked excerpt per entry.**  The single carried-over fragment of raw
+  tool text is ``excerpt``: the dominant unrecovered error, flattened to one
+  line, secret-shaped runs replaced, capped at :data:`EXCERPT_MAX_CHARS`.  It
+  exists because a verdict cannot be reviewed after the fact — 35 ``read_file``
+  failures had been labelled ``syntax_error`` and nothing on disk said why.
+  It is never rendered into a prompt; the renderer only emits canonical
+  templates.
 * **One cron job + shared lock.**  A non-blocking cross-platform lock guards
   both harvest and distillation; distillation rides on this job, not a second
   one.
@@ -51,6 +58,7 @@ for an unexpected top-level failure (the cron scheduler surfaces it).
 from __future__ import annotations
 
 import json
+import re
 import sys
 import time
 from collections import Counter
@@ -108,6 +116,7 @@ except ImportError:
 try:
     from agent.experience_bank import (  # noqa: E402
         CATEGORY_TO_DIMENSION,
+        EXCERPT_MAX_CHARS,
         ExperienceEntry,
         append_entry,
         experience_lock,
@@ -187,7 +196,7 @@ _MAX_ITER_MARKER = "You've reached the maximum number of tool-calling iterations
 #: Categories whose CATEGORY_TO_DIMENSION assignment is unambiguous — only
 #: these may set primary_dimension (design-review honest-null rule).
 _UNAMBIGUOUS_CATEGORIES = frozenset(
-    {"network", "permission", "not_found", "syntax_error"}
+    {"network", "permission", "not_found", "syntax_error", "validation"}
 )
 
 #: Candidate dimension lists for the ambiguous categories; primary stays None.
@@ -317,6 +326,43 @@ def _message_text(msg: Dict[str, Any]) -> str:
     return ""
 
 
+#: Tools that run or carry generated code, and so can genuinely emit a syntax
+#: error.  Every other tool reports a bad argument or an unreadable input when
+#: it fails — labelling that a ``syntax_error`` taught "run a syntax check on
+#: your code" to sessions whose ``read_file`` had simply been handed a binary.
+_CODE_BEARING_TOOLS = frozenset({"execute_code", "terminal", "tool_call"})
+
+#: Shapes that must never reach the bank verbatim, whatever the tool said.
+_SECRET_SHAPES = (
+    re.compile(
+        r"(?i)\b(bearer|token|api[_-]?key|apikey|secret|password|passwd|pwd)"
+        r"\s*[:=]?\s*\S+"
+    ),
+    re.compile(r"\b[A-Za-z0-9_\-]{32,}\b"),
+    re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.]{2,}\b"),
+)
+
+
+def _mask_excerpt(text: Any) -> str:
+    """Return one flattened, secret-masked, capped line of tool error text.
+
+    Masking happens here — the single point where raw tool output enters the
+    bank — because an error string can quote a token, a key or an address back
+    at us.  The result is for a human reviewing a verdict; it never reaches a
+    prompt.
+
+    Повертає один рядок помилки без секретів — для перегляду рішення, не для
+    промпта.
+    """
+    flat = " ".join(str(text or "").split())
+    flat = _SECRET_SHAPES[0].sub(lambda m: f"{m.group(1)}=<redacted>", flat)
+    flat = _SECRET_SHAPES[1].sub("<redacted>", flat)
+    flat = _SECRET_SHAPES[2].sub("<email>", flat)
+    if len(flat) > EXCERPT_MAX_CHARS:
+        flat = flat[: EXCERPT_MAX_CHARS - 1] + "…"
+    return flat
+
+
 def analyze_session(messages: List[Dict[str, Any]], ended: bool) -> Dict[str, Any]:
     """Deterministically analyze one session's messages.
 
@@ -338,7 +384,7 @@ def analyze_session(messages: List[Dict[str, Any]], ended: bool) -> Dict[str, An
         m for m in messages if m.get("role") == "tool"
     ]
     last_success_idx: Dict[str, int] = {}
-    failures: List[tuple] = []  # (index, tool, category)
+    failures: List[tuple] = []  # (index, tool, category, content)
     for idx, msg in enumerate(tool_msgs):
         tool = _scrub_tool_name(msg.get("tool_name"))
         content = _message_text(msg)
@@ -346,15 +392,19 @@ def analyze_session(messages: List[Dict[str, Any]], ended: bool) -> Dict[str, An
             str(msg.get("tool_name") or ""), content
         )
         if is_error:
-            category = ErrorClassifier().classify(content)
-            failures.append((idx, tool, category.value))
+            category = ErrorClassifier().classify(content).value
+            if category == "syntax_error" and tool not in _CODE_BEARING_TOOLS:
+                # This tool cannot emit a syntax error of its own; what it
+                # rejected was the arguments or the input's format.
+                category = "validation"
+            failures.append((idx, tool, category, content))
         else:
             last_success_idx[tool] = idx
 
     unrecovered: Counter = Counter()   # (tool, category) -> count
     recovered_per_tool: Counter = Counter()
     first_seen_order: List[tuple] = []
-    for idx, tool, category in failures:
+    for idx, tool, category, _content in failures:
         if idx > last_success_idx.get(tool, -1):
             key = (tool, category)
             if key not in unrecovered:
@@ -370,12 +420,19 @@ def analyze_session(messages: List[Dict[str, Any]], ended: bool) -> Dict[str, An
     # first occurrence order for full determinism.
     dominant_tool: Optional[str] = None
     dominant_category: Optional[str] = None
+    dominant_excerpt = ""
     if unrecovered:
         dominant_key = max(
             first_seen_order,
             key=lambda k: unrecovered[k],
         )
         dominant_tool, dominant_category = dominant_key
+        # Keep the first failure that matches the dominant pair, so the bank
+        # can answer "what did it actually say" months later.
+        for _idx, fail_tool, fail_category, fail_content in failures:
+            if (fail_tool, fail_category) == dominant_key:
+                dominant_excerpt = _mask_excerpt(fail_content)
+                break
 
     # ── Strong failure signals (persisted, high-confidence markers only) ──
     final_assistant = ""
@@ -462,6 +519,7 @@ def analyze_session(messages: List[Dict[str, Any]], ended: bool) -> Dict[str, An
         "failure_category": dominant_category,
         "tool": dominant_tool,
         "analysis": analysis,
+        "excerpt": dominant_excerpt,
         "stats": {
             "tool_calls": len(tool_msgs),
             "tool_errors": len(failures),
@@ -631,6 +689,7 @@ def run_harvest(
 
             verdict["stats"]["source_last_message_id"] = source_last_message_id
             entry = ExperienceEntry(
+                v=2,
                 ts=ended_at,
                 session_id=session_id,
                 platform=str(row.get("source") or ""),

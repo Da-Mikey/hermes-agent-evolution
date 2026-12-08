@@ -814,3 +814,88 @@ def test_set_harvest_state_does_not_mutate_caller_dict():
     eb.set_harvest_state(state)
     state["a"] = 999
     assert eb.get_harvest_state() == {"a": 1}
+
+
+# ---------------------------------------------------------------------------
+# Tool-agnostic guidance, the validation template, and the excerpt field
+# ---------------------------------------------------------------------------
+
+def _mk_pattern(**overrides):
+    base = dict(
+        id="p",
+        dimension="context",
+        category="not_found",
+        tool=None,
+        trigger="trigger",
+        guidance="guidance",
+        evidence_count=5,
+        first_seen=1_000.0,
+        last_seen=2_000.0,
+    )
+    base.update(overrides)
+    return ExperiencePattern(**base)
+
+
+def test_tool_agnostic_guidance_survives_a_tool_the_install_no_longer_has():
+    """The allow-list gates tool names, not lessons that never name a tool."""
+    p = _mk_pattern(tool="a_tool_removed_long_ago")
+
+    block = eb.format_patterns_prompt([p], valid_tool_names={"terminal"})
+
+    assert "verify it exists" in block
+
+
+def test_tool_scoped_guidance_still_needs_a_live_tool():
+    p = _mk_pattern(
+        id="tool-network",
+        dimension="tool",
+        category="network",
+        tool="a_tool_removed_long_ago",
+    )
+
+    assert eb.format_patterns_prompt([p], valid_tool_names={"terminal"}) == ""
+
+
+def test_validation_template_names_the_tool_that_rejected_the_call():
+    p = _mk_pattern(
+        id="tool-validation",
+        dimension="tool",
+        category="validation",
+        tool="read_file",
+    )
+
+    block = eb.format_patterns_prompt([p], valid_tool_names={"read_file"})
+
+    assert "`read_file`" in block
+    assert "what you passed it" in block
+
+
+def test_every_category_to_dimension_pair_with_a_template_is_reachable():
+    """A template nobody can render is dead weight; catch it at test time."""
+    valid = {"read_file"}
+    for (dimension, category) in eb.GUIDANCE_TEMPLATES:
+        p = _mk_pattern(
+            id=f"{dimension}-{category}",
+            dimension=dimension,
+            category=category,
+            tool="read_file",
+        )
+        assert eb.format_patterns_prompt([p], valid_tool_names=valid).strip(), (
+            f"template for {(dimension, category)} renders nothing"
+        )
+
+
+def test_excerpt_round_trips_through_the_schema():
+    entry = ExperienceEntry(excerpt="permission denied", tool="read_file")
+
+    assert ExperienceEntry.from_dict(entry.to_dict()).excerpt == "permission denied"
+
+
+def test_excerpt_is_clipped_on_read_and_absent_is_empty():
+    payload = ExperienceEntry(excerpt="x" * 50, tool="read_file").to_dict()
+
+    payload["excerpt"] = "y" * 400
+    assert len(ExperienceEntry.from_dict(payload).excerpt) == eb.EXCERPT_MAX_CHARS
+
+    del payload["excerpt"]
+    assert ExperienceEntry.from_dict(payload).excerpt == ""

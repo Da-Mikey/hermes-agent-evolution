@@ -891,3 +891,106 @@ class TestImportFallback:
             assert entries[-1].failure_category == "unknown"
         finally:
             reloaded._restore_fn()
+
+
+# ---------------------------------------------------------------------------
+# The category must fit the tool, the excerpt must be reviewable, and the
+# success verdict must describe the ending rather than the middle.
+# ---------------------------------------------------------------------------
+
+class TestCategoryFitsTheTool:
+    def test_file_tool_syntax_text_is_validation_not_syntax_error(self):
+        """read_file cannot emit a syntax error of its own — it rejected input."""
+        verdict = eh.analyze_session(
+            [
+                _user(),
+                _tool_error(
+                    "read_file",
+                    json.dumps({"error": "SyntaxError: unexpected EOF while parsing"}),
+                ),
+                _assistant("Could not read it."),
+            ],
+            ended=True,
+        )
+        assert verdict["failure_category"] == "validation"
+        assert verdict["primary_dimension"] == "tool"
+        assert verdict["tool"] == "read_file"
+
+    def test_code_tool_syntax_text_stays_syntax_error(self):
+        """execute_code really does emit its own syntax errors."""
+        verdict = eh.analyze_session(
+            [
+                _user(),
+                _tool_error(
+                    "execute_code",
+                    json.dumps({"error": "SyntaxError: unexpected EOF while parsing"}),
+                ),
+                _assistant("That failed."),
+            ],
+            ended=True,
+        )
+        assert verdict["failure_category"] == "syntax_error"
+        assert verdict["primary_dimension"] == "output"
+
+
+class TestExcerpt:
+    """A verdict alone cannot be reviewed; the excerpt is the evidence."""
+
+    def test_secrets_and_addresses_are_masked(self):
+        secret = "9f8e7d6c5b4a39281706f5e4d3c2b1a0deadbeef"
+        verdict = eh.analyze_session(
+            [
+                _user(),
+                _tool_error(
+                    "read_file",
+                    json.dumps(
+                        {
+                            "error": (
+                                f"read failed api_key={secret} and token {secret} "
+                                "contact ops@example.com then SyntaxError"
+                            )
+                        }
+                    ),
+                ),
+                _assistant("Nope."),
+            ],
+            ended=True,
+        )
+        excerpt = verdict["excerpt"]
+        assert excerpt
+        assert "\n" not in excerpt
+        assert secret not in excerpt
+        assert "ops@example.com" not in excerpt
+        assert "<redacted>" in excerpt
+        assert "<email>" in excerpt
+
+    def test_excerpt_is_capped(self):
+        verdict = eh.analyze_session(
+            [
+                _user(),
+                _tool_error("read_file", json.dumps({"error": "boom " * 200})),
+                _assistant("Nope."),
+            ],
+            ended=True,
+        )
+        assert 0 < len(verdict["excerpt"]) <= eb.EXCERPT_MAX_CHARS
+
+    def test_no_unrecovered_error_means_no_excerpt(self):
+        verdict = eh.analyze_session([_user(), _assistant("Done.")], ended=True)
+        assert verdict["excerpt"] == ""
+
+
+class TestSuccessVerdictMeaning:
+    def test_clean_ending_after_an_unrecovered_error_is_unknown(self):
+        """``success`` describes the ending, so it must not claim a clean run."""
+        verdict = eh.analyze_session(
+            [
+                _user(),
+                _tool_error("read_file", json.dumps({"error": "boom"})),
+                _assistant("Done anyway."),
+            ],
+            ended=True,
+        )
+        assert verdict["stats"]["unrecovered_errors"] == 1
+        assert verdict["success"] is None
+        assert verdict["success"] is not True

@@ -61,6 +61,7 @@ __all__ = [
     "HARNESS_DIMENSIONS",
     "CATEGORY_TO_DIMENSION",
     "CONFIDENCE_LEVELS",
+    "EXCERPT_MAX_CHARS",
     "GUIDANCE_TEMPLATES",
     "ExperienceEntry",
     "ExperiencePattern",
@@ -145,6 +146,13 @@ GUIDANCE_TEMPLATES: Dict[tuple[str, str], tuple[str, str]] = {
         "When `{tool}` calls time out, reduce the command's scope (narrower search, "
         "smaller batch, explicit timeout flag) instead of retrying the same invocation.",
     ),
+    ("tool", "validation"): (
+        "`{tool}` rejected its arguments or the input it was given",
+        "When `{tool}` rejects a call, the fault is in what you passed it, not in "
+        "what came back: re-read the tool's parameter contract and check that the "
+        "input is text in the format it expects (a .docx, a notebook or a binary is "
+        "not), then fix the call instead of retrying it unchanged.",
+    ),
     ("context", "not_found"): (
         "A referenced file path or resource does not exist",
         "Before referencing a path or resource, verify it exists (list the parent "
@@ -161,6 +169,22 @@ GUIDANCE_TEMPLATES: Dict[tuple[str, str], tuple[str, str]] = {
 }
 
 _SECONDS_PER_DAY = 86400.0
+
+#: Longest excerpt stored on a harvested entry — enough to recognise the
+#: failure, far too short to carry a usable payload.
+EXCERPT_MAX_CHARS = 200
+
+
+def _clip_excerpt(value: Any) -> str:
+    """Coerce a stored excerpt to a single clipped line (never raises)."""
+    if not isinstance(value, str):
+        return ""
+    text = " ".join(value.split())
+    if len(text) > EXCERPT_MAX_CHARS:
+        text = text[: EXCERPT_MAX_CHARS - 1] + "…"
+    return text
+
+
 _SAFE_TOOL_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_")
 _WINDOWS_LOCK_CONTENTION_ERRORS = frozenset({33, 36})
 
@@ -334,15 +358,19 @@ class ExperienceEntry:
     """One harvested per-session diagnosis.
 
     Attributes:
-        v: Schema version (currently 1).  ``from_dict`` defaults to 1 when
-            the key is absent, so v0 lines written before versioning still
-            deserialize.
+        v: Schema version — 2 when the entry carries an ``excerpt``, 1 before
+            that.  ``from_dict`` defaults to 1 when the key is absent, so v0
+            lines written before versioning still deserialize.
         ts: Epoch seconds when the entry was recorded.
         session_id: Source session identifier.
         platform: Originating platform (``"cli"``, ``"telegram"``, ...).
         model: Model identifier used by the session.
         success: Tri-state outcome — ``True`` / ``False`` / ``None`` for
-            unknown (we have no ground-truth labels).
+            unknown (we have no ground-truth labels).  ``True`` is recorded
+            only for a session that ended with zero unrecovered tool errors,
+            so a clean finish after a dozen failed calls reads ``None``, not
+            ``True``: the verdict describes how the session ended, never how
+            much of it failed.
         outcome_source: Which heuristic produced the *success* verdict,
             e.g. ``"heuristic:unhandled_exception"``; empty when none.
         confidence: ``"high"`` or ``"low"`` — how much trust to place in
@@ -356,6 +384,12 @@ class ExperienceEntry:
         failure_category: ``FailureCategory.value`` string, or ``None``.
         tool: Dominant failing tool name when known, else ``None``.
         analysis: Free-text diagnosis summary.
+        excerpt: Short, secret-masked excerpt of the dominant unrecovered tool
+            error, at most :data:`EXCERPT_MAX_CHARS` characters.  Stored so a
+            mis-attributed category can be reviewed after the fact — the
+            verdict alone cannot tell you what actually went wrong.  Never
+            rendered into a prompt: the renderer only ever emits the canonical
+            template for a ``(dimension, category)`` pair.
         stats: Session counters, e.g. ``tool_calls``, ``tool_errors``,
             ``iterations``.
     """
@@ -374,6 +408,7 @@ class ExperienceEntry:
     failure_category: Optional[str] = None
     tool: Optional[str] = None
     analysis: str = ""
+    excerpt: str = ""
     stats: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -407,6 +442,7 @@ class ExperienceEntry:
             "failure_category": self.failure_category,
             "tool": self.tool,
             "analysis": self.analysis,
+            "excerpt": self.excerpt,
             "stats": dict(self.stats),
         }
 
@@ -459,6 +495,7 @@ class ExperienceEntry:
             ),
             tool=str(tool) if tool else None,
             analysis=str(d.get("analysis", "")),
+            excerpt=_clip_excerpt(d.get("excerpt")),
             stats=dict(stats) if isinstance(stats, dict) else {},
         )
 
@@ -787,17 +824,22 @@ def _render_pattern_guidance(
     template = GUIDANCE_TEMPLATES.get((pattern.dimension, pattern.category))
     if template is None:
         return None
+    guidance = template[1]
+    if "{tool}" not in guidance:
+        # Tool-agnostic advice stays true whatever the tool was called, so a
+        # stale name must not silence it.  The allow-list exists to keep an
+        # unknown tool out of the prompt, not to gate lessons that never name
+        # one — that gate silently dropped every `not_found` lesson whose tool
+        # had since been removed from the install.
+        return guidance
     tool = pattern.tool
-    if tool is not None and (
+    if not tool:
+        return None
+    if (
         len(tool) > 64
         or any(ch not in _SAFE_TOOL_CHARS for ch in tool)
         or tool not in valid_tool_names
     ):
-        return None
-    guidance = template[1]
-    if "{tool}" not in guidance:
-        return guidance
-    if not tool:
         return None
     return guidance.format(tool=tool)
 
