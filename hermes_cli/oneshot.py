@@ -567,6 +567,21 @@ def _run_agent(
 
     skills_prompt = _build_preloaded_skills_prompt(skills)
 
+    # Issue #549: `-z`/`--oneshot` is the one path with neither a wall clock nor a human watching,
+    # so it must carry the operator's turn cap like every other production construction site
+    # (cli.py, gateway/run.py, cron/scheduler.py). Same precedence as cli.py's
+    # _init_turn_limits: config agent.max_turns > root max_turns > HERMES_MAX_ITERATIONS >
+    # unlimited. `max_turns: none` stays a loud opt-out and resolves to sys.maxsize.
+    from hermes_cli.config import resolve_turn_limit
+
+    _agent_cfg = cfg.get("agent") if isinstance(cfg.get("agent"), dict) else {}
+    max_iterations = resolve_turn_limit(
+        next(
+            (v for v in (_agent_cfg.get("max_turns"), cfg.get("max_turns")) if v is not None),
+            os.getenv("HERMES_MAX_ITERATIONS"),
+        )
+    )
+
     # The try spans agent construction (not just ``chat``) so the store is always closed, even when
     # ``AIAgent(...)`` raises — the one-shot exit path hard-exits via os._exit and skips finalizers.
     agent = None
@@ -587,6 +602,7 @@ def _run_agent(
             fallback_model=get_fallback_chain(cfg) or None,
             ephemeral_system_prompt=skills_prompt,
             reasoning_config=reasoning_config,
+            max_iterations=max_iterations,
             # The only interactive callback wired: no user sits at a terminal. Sudo prompts gate on
             # HERMES_INTERACTIVE (never set), hook approval via HERMES_ACCEPT_HOOKS=1, dangerous
             # commands via HERMES_YOLO_MODE=1, skill secret capture degrades gracefully.
