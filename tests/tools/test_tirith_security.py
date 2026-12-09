@@ -382,15 +382,33 @@ class TestFailedDownloadCaching:
 class TestExplicitPathNoAutoDownload:
     @patch("tools.tirith_security._install_tirith")
     @patch("tools.tirith_security.shutil.which", return_value=None)
-    def test_tilde_explicit_path_missing_no_download(self, mock_which, mock_install):
-        """An explicit ~/path that doesn't exist must NOT trigger download."""
+    def test_tilde_explicit_path_missing_no_download(self, mock_which, mock_install,
+                                                     tmp_path):
+        """An explicit ~/path that doesn't exist must NOT trigger download.
+
+        The home expansion is redirected into ``tmp_path``: a developer machine (or
+        CI runner) may genuinely have tirith installed at ``~/bin/tirith``, in which
+        case the resolver correctly finds it and this fixture would fail for a reason
+        that has nothing to do with the behaviour under test.
+        """
         from tools.tirith_security import _resolve_tirith_path, _INSTALL_FAILED
         _tirith_mod._resolved_path = None
 
-        result = _resolve_tirith_path("~/bin/tirith")
+        missing = str(tmp_path / "bin" / "tirith")
+        assert not os.path.exists(missing)
+        real_expanduser = os.path.expanduser
+
+        def fake_expanduser(path):
+            return missing if path.startswith("~") else real_expanduser(path)
+
+        with patch("tools.tirith_security.os.path.expanduser",
+                   side_effect=fake_expanduser):
+            result = _resolve_tirith_path("~/bin/tirith")
+
         mock_install.assert_not_called()
         assert _tirith_mod._resolved_path is _INSTALL_FAILED
-        assert "~" not in result  # tilde still expanded
+        assert result == missing      # resolved to the redirected, absent path
+        assert "~" not in result      # tilde still expanded
 
         _tirith_mod._resolved_path = None
 
