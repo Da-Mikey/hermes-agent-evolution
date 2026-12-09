@@ -179,10 +179,18 @@ def test_oneshot_wires_session_db_for_recall(monkeypatch):
     monkeypatch.setitem(sys.modules, "run_agent", mod("run_agent", AIAgent=FakeAgent))
     # Oneshot borrows the process-shared registry handle (one writer per state.db path).
     monkeypatch.setitem(sys.modules, "hermes_state_registry", mod("hermes_state_registry", acquire=fake_acquire))
+    # The stub below replaces the whole module, so anything oneshot imports from
+    # hermes_cli.config at call time must be present on it (#549 added resolve_turn_limit).
+    from hermes_cli.config import resolve_turn_limit as _real_resolve_turn_limit
+
     monkeypatch.setitem(
         sys.modules,
         "hermes_cli.config",
-        mod("hermes_cli.config", load_config=lambda: {"model": {"default": "m"}}),
+        mod(
+            "hermes_cli.config",
+            load_config=lambda: {"model": {"default": "m"}},
+            resolve_turn_limit=_real_resolve_turn_limit,
+        ),
     )
     monkeypatch.setitem(
         sys.modules,
