@@ -141,7 +141,7 @@ def _auth_headers(token: str) -> Dict[str, str]:
 
 
 # domain -> description template; see ``_format_state_change`` for the fields.
-_TURNED = "[Home Assistant] {name}: turned {on_off}"
+_TURNED = "[Home Assistant] {name} ({entity_id}): turned {on_off}"
 _DOMAIN_TEMPLATES = {
     "climate": (
         "[Home Assistant] {name}: HVAC mode changed from "

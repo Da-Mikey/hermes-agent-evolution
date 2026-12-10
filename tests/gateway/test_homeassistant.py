@@ -84,6 +84,15 @@ class TestFormatStateChange:
         assert "22.5C" in msg and "25.1C" in msg
         assert "Living Room Temp" in msg
 
+    def test_turned_notice_names_the_entity(self):
+        msg = self.fmt(
+            "light.kitchen",
+            {"state": "off"},
+            {"state": "on", "attributes": {"friendly_name": "Kitchen"}},
+        )
+        assert "turned on" in msg
+        assert "light.kitchen" in msg, "notice must name the entity, not just the friendly name"
+
 
 
 
