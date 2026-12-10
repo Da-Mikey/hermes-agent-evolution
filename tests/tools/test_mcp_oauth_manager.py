@@ -171,12 +171,22 @@ async def test_handle_401_dedup_survives_even_if_task_reference_dropped(tmp_path
 import asyncio
 from types import SimpleNamespace
 
+import httpx2
+
 
 def _fake_response(status, url, body):
-    """A minimal stand-in for the httpx.Response the SDK feeds our bridge."""
+    """A minimal stand-in for the httpx2.Response the SDK feeds our bridge.
+
+    ``request`` is a real ``httpx2.Request``, not a bare namespace: mcp 2.3.0's
+    ``next_request_within_origin`` reads ``response.request.method`` and
+    ``.url.userinfo`` (``mcp/shared/_httpx_utils.py``), which a url-only stub
+    does not carry.  ``next_request`` is None because none of these fixtures is
+    a redirect response.
+    """
     resp = MagicMock()
     resp.status_code = status
-    resp.request = SimpleNamespace(url=url)
+    resp.request = httpx2.Request("POST", url)
+    resp.next_request = None
 
     async def _aread():
         return body
