@@ -97,7 +97,7 @@
           "tests/gateway/test_goal_gate_access.py (the upstream spec for this fix) present and 5 passed",
           "inherited from base v2026.9.24, which is after the v2026.9.7 fix"
         ],
-        "control": "drove hermes_cli.goal_command.dispatch_goal_command with authorize_gate=lambda: None (pre-fix gateway behaviour): add_gate WAS called with 'touch /tmp/host-in-the-shell' -> the green test provably depends on the guard, so the instrument can fail",
+        "control": "drove hermes_cli.goal_command.dispatch_goal_command with authorize_gate=lambda: None (pre-fix gateway behaviour): add_gate WAS called with a marker filename 'touch <scratch>/host-in-the-shell' -> the green test provably depends on the guard, so the instrument can fail",
         "residual_risk": "hermes_cli/goals.py:382 still runs gate commands with subprocess.run(shell=True) in the gateway process -- intended for a configured admin, which is the only remaining way to store a gate",
         "operational_note": "no allow_admin_from / group_allow_admin_from exists in ~/.hermes/config.yaml, so /goal gate add from a messaging platform is refused for EVERY sender including the owner. Security-correct; the feature is simply unavailable until an admin id is configured. Configuring it grants host-shell rights to a chat identity -- owner's call, deliberately not set by this run.",
         "report": "~/.hermes/evolution/upstream/2026-12-03.md"
