@@ -40,6 +40,60 @@ _OWNER_FAILURE_LOG_MAX_BYTES = 1024 * 1024
 _OWNER_STDERR_TAIL_LIMIT = 320
 
 
+def _hermes_home_dir() -> Path:
+    """Stable shared directory for control processes (``$HERMES_HOME``)."""
+    try:
+        from hermes_constants import get_hermes_home
+
+        return Path(get_hermes_home())
+    except Exception:
+        return Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
+
+
+def _owner_script_path() -> str:
+    """Absolute path to the supervisor script, resolved without a cwd (#556).
+
+    ``Popen`` chdirs to ``cwd`` before exec, so a script path that is relative — even to
+    a momentarily unreadable directory — is looked up in the wrong tree. CPython then
+    exits 2 ("can't open file ...") before it can emit one handshake byte, which is
+    precisely the signature the failure capture records: ``rc=2``, empty stderr, ~40 ms.
+    """
+    try:
+        return str(Path(__file__).resolve().with_name("local_process_owner.py"))
+    except OSError:
+        return os.path.join(os.path.dirname(__file__), "local_process_owner.py")
+
+
+def _owner_spawn_cwd(requested) -> tuple[str | None, str | None]:
+    """Resolve the cwd handed to the lifetime owner: ``(cwd, note)``.
+
+    #556 — the owner is a *control* process; it gains nothing from inheriting the
+    session's cwd and inherits a hard failure mode when that directory is pruned while
+    the session is still alive (measured: 123 events in 5 nights, every one inside the
+    22:2x window, every one ``rc=2`` before READY). A dead directory is therefore
+    replaced by a directory that exists, and the substitution is reported rather than
+    concealed.
+
+    ``None`` is returned only when the requested directory is unusable *and* no stable
+    fallback can be created — in that case the caller keeps Popen's inherit behaviour.
+    """
+    if requested:
+        with contextlib.suppress(OSError, ValueError):
+            if os.path.isdir(requested) and os.access(requested, os.X_OK):
+                return os.path.abspath(requested), None
+    fallback = _hermes_home_dir()
+    try:
+        fallback.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return (
+            None,
+            f"requested cwd {requested!r} unusable; no stable fallback available",
+        )
+    return str(
+        fallback
+    ), f"requested cwd {requested!r} unusable; owner spawned in {fallback}"
+
+
 def owner_failure_log_path() -> Path:
     """Durable location of the owner-failure records (``$HERMES_HOME/state/``)."""
     try:
@@ -97,8 +151,21 @@ class LocalProcessHandle:
         """Spawn the lifetime owner, replaying ONCE if it dies before READY."""
         for attempt in range(1, _OWNER_STARTUP_ATTEMPTS + 1):
             started_at = time.monotonic()
+            # #556 — resolve the owner's cwd once per attempt. A replayed spawn must not
+            # inherit the directory that killed its predecessor: that is why the measured
+            # 1.89 attempts per event added attempts without adding a single success.
+            owner_cwd, cwd_note = _owner_spawn_cwd(kwargs.get("cwd"))
+            self._owner_cwd = owner_cwd
+            self._owner_cwd_note = cwd_note
+            if cwd_note:
+                logger.warning("Local process owner cwd: %s", cwd_note)
+            attempt_kwargs = dict(kwargs)
+            if owner_cwd is not None:
+                # Never conceal the substitution, and never drop a requested cwd when
+                # no fallback exists — the failure should stay honest.
+                attempt_kwargs["cwd"] = owner_cwd
             try:
-                self._open_once(args, kwargs)
+                self._open_once(args, attempt_kwargs)
                 return
             except _OwnerStartupRace as exc:
                 # #417 — capture durably BEFORE deciding to replay, and leave the exception
@@ -167,10 +234,21 @@ class LocalProcessHandle:
                 record["supervisor_returncode"] = owner.poll()
             with contextlib.suppress(Exception):
                 record["supervisor_stderr_tail"] = self._owner_stderr_tail()
+        # #556 — the owner's own error text, sent over the control socket before it
+        # exits. The owner's stderr is the workload's stderr pipe, so a traceback there
+        # is captured by nothing; this channel belongs to the handshake alone.
+        record["supervisor_diagnostic"] = getattr(self, "_owner_diagnostic", None)
         try:
             record["cwd"] = os.getcwd()
-        except OSError:
-            pass
+            with contextlib.suppress(OSError):
+                stat = os.stat(record["cwd"])
+                record["cwd_dev_ino"] = f"{stat.st_dev}:{stat.st_ino}"
+        except OSError as exc:
+            # Its own field: a missing cwd IS the measured signature (#556), and an
+            # empty value here must read as "unresolvable", never as "not recorded".
+            record["cwd_error"] = f"{type(exc).__name__}: {exc.strerror or exc}"
+        record["owner_cwd"] = getattr(self, "_owner_cwd", None)
+        record["owner_cwd_note"] = getattr(self, "_owner_cwd_note", None)
         return record
 
     def _record_owner_failure(
@@ -189,6 +267,7 @@ class LocalProcessHandle:
     def _open_once(self, args, kwargs):
         """Spawn the owner and complete the READY/STARTED handshake."""
         self._buffer = b""  # a failed attempt leaves partial bytes behind
+        self._owner_diagnostic = None  # #556 — one diagnostic line per attempt
         parent, child = socket.socketpair()
         self._control = parent
         self._owner = None
@@ -197,7 +276,7 @@ class LocalProcessHandle:
                 [
                     sys.executable,
                     "-I",
-                    str(Path(__file__).with_name("local_process_owner.py")),
+                    _owner_script_path(),
                     str(child.fileno()),
                     *args,
                 ],
@@ -253,6 +332,12 @@ class LocalProcessHandle:
                 raise RuntimeError("Local process owner exited during dispatch")
             self._buffer += chunk
         line, self._buffer = self._buffer.split(b"\n", 1)
+        if retryable and line.startswith(b"ERROR "):
+            # #556 — the supervisor named its own startup failure before exiting. Keep
+            # the exception text byte-identical (the failure classifier keys on it) and
+            # carry the detail in the record instead.
+            self._owner_diagnostic = line[6:].decode("utf-8", "replace")
+            raise _OwnerStartupRace("Local process owner failed to initialize")
         return line
 
     @property
