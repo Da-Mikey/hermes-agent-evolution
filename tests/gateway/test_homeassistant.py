@@ -84,6 +84,32 @@ class TestFormatStateChange:
         assert "22.5C" in msg and "25.1C" in msg
         assert "Living Room Temp" in msg
 
+    def test_binary_sensor_keeps_trigger_wording(self):
+        msg = self.fmt(
+            "binary_sensor.washer_power",
+            {"state": "off", "attributes": {"friendly_name": "Washer Power"}},
+            {"state": "on", "attributes": {"friendly_name": "Washer Power"}},
+        )
+        assert msg == "[Home Assistant] Washer Power: triggered (was cleared)"
+
+    def test_binary_sensor_unavailable_is_named_not_collapsed_to_cleared(self):
+        """An appliance dropping off reports that, not a no-op "cleared"."""
+        msg = self.fmt(
+            "binary_sensor.washer_child_lock",
+            {"state": "off", "attributes": {"friendly_name": "Washer Child lock"}},
+            {"state": "unavailable", "attributes": {"friendly_name": "Washer Child lock"}},
+        )
+        assert msg == "[Home Assistant] Washer Child lock: unavailable (was cleared)"
+
+    def test_binary_sensor_recovering_from_unavailable_says_where_it_came_from(self):
+        msg = self.fmt(
+            "binary_sensor.washer_child_lock",
+            {"state": "unavailable", "attributes": {"friendly_name": "Washer Child lock"}},
+            {"state": "off", "attributes": {"friendly_name": "Washer Child lock"}},
+        )
+        assert msg == "[Home Assistant] Washer Child lock: cleared (was unavailable)"
+        assert "cleared (was cleared)" not in msg
+
 
 
 
