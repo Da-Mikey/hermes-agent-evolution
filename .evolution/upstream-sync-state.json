@@ -143,5 +143,46 @@
     "open_pr_state_at_run": "8 PRs open, all mergeable=MERGEABLE with SUCCESS/SKIPPED checks, none merged: #369 (state), #368 (pipe-to-shell launchers), #362 (redaction hardening, 44 commits), #324 (CDP metadata floor), #294 (dependency CVEs), #276 (plugin gate on websockets), #264 (revoked allowlist), #191 (v0.21.6 security). Four are security work with no path to main except an owner merge click - that is the outstanding exposure, not v0.23.1.",
     "report": "~/.hermes/evolution/upstream/2026-11-11.md",
     "_note": "v0.23.1 is NOT merged. integrated_tag deliberately stays v2026.9.24 and synced_through_commit is untouched: release-track assessments are recorded here, not in the incremental cursor."
-  }
+  },
+    "security_triage_20261207": {
+      "run_date": "2026-12-07",
+      "latest_release_checked": "v0.23.6",
+      "latest_release_published_at": "2026-12-02T05:35:59Z",
+      "release_track_result": "nothing new: v0.23.6 is still the newest stable release and remains assessed/deferred (336 conflicting files). Marker guard re-measured false.",
+      "advisory_source": "gh api repos/nousresearch/hermes-agent/security-advisories",
+      "advisories_published": 3,
+      "triage": {
+        "GHSA-rfch-f32v-386j": "medium CVSS 6.7, published 2026-12-07T02:22:48Z; affected <=0.23.3, patched 0.23.4; incomplete fix of GHSA-mcfc-hp25-cjv7. APPLICABLE at our 0.21.5 -> backported from upstream PR #158985 (commits edb6cf091b, b0a0d4423c, 33b1955272, bb06a61c87) as fork PR 533.",
+        "GHSA-8hwc-9vw4-p6q9": "high CVE-2026-144411; affected >=0.20.1,<0.21.1, patched 0.21.1. NOT applicable: we are 0.21.5, above the affected range.",
+        "GHSA-p22p-9ph6-gmrh": "high CVE-2026-130164; affected >=0.21.6,<0.23.2, patched 0.23.2. NOT applicable: we are 0.21.5, below the affected range."
+      },
+      "backport_pr": 533,
+      "deferred_from_backport": [
+        {
+          "sha": "7f441df10c",
+          "reason": "binds the hosted-plugin lookup cache added by aeef1cf1f5 (not in this fork) and edits a test file we do not have"
+        },
+        {
+          "sha": "885c1ab642",
+          "reason": "refinement of 7f441df10c; modifies a block that commit introduces"
+        },
+        {
+          "sha": "0922a3598e",
+          "reason": "needs _dashboard_name from 7f441df10c; this fork's _plugin_spellings already adds the portable manifest name"
+        },
+        {
+          "sha": "b94562ede9",
+          "reason": "same dependency on 7f441df10c"
+        },
+        {
+          "sha": "aeef1cf1f5",
+          "reason": "passenger: perf cache, not security content"
+        },
+        {
+          "sha": "670db3a279",
+          "reason": "passenger: refactor dropping the unused _key field"
+        }
+      ],
+      "_note": "synced_through_commit is NOT advanced by release-track assessment or by a security backport. Recorded here additively because PR #495 currently owns the release_sync block."
+    }
 }
