@@ -326,7 +326,8 @@ class TestUnsupportedPlatform:
              patch("tools.tirith_security.subprocess.run") as mock_run, \
              patch("tools.tirith_security._resolve_tirith_path") as mock_resolve:
             result = check_command_security("rm -rf /")
-            assert result == {"action": "allow", "findings": [], "summary": ""}
+            assert result == {"action": "allow", "findings": [], "summary": "",
+                              "decided_by": "unsupported"}
             mock_run.assert_not_called()
             mock_resolve.assert_not_called()
 
@@ -761,7 +762,8 @@ class TestEmojiVariationSelectorSuppression:
         # SMP emoji, Dingbats/Misc Symbols, and BMP singletons outside those blocks (ℹ ▶).
         result = check_command_security('ls "🗞️ Journal/" "✅️ Projects/" "ℹ️ Info/" "▶️ Media/"')
 
-        assert result == {"action": "allow", "findings": [], "summary": ""}
+        assert result == {"action": "allow", "findings": [], "summary": "",
+                          "decided_by": "scan"}
 
     @pytest.mark.parametrize("command, findings", [
         ("printf 'a️'", _VS),            # VS16 after a letter
@@ -814,3 +816,92 @@ class TestMkdtempOSErrorNoSpace:
             _install_tirith(log_failures=False)
         after = set(glob.glob("/tmp/tirith-install-*"))
         assert after - before == set()
+
+
+# ---------------------------------------------------------------------------
+# The breaker obeys the failure policy, and every verdict names its branch (#562)
+# ---------------------------------------------------------------------------
+
+class TestBreakerHonoursFailPolicy:
+    """The circuit breaker is a failure exit, so ``tirith_fail_open`` governs it.
+
+    Issue #562: with ``tirith_fail_open: false`` the operator's policy covered
+    exactly ``_CRASH_LIMIT`` commands; after the third consecutive spawn failure
+    every command was allowed, unscanned, for the whole TTL window.
+    """
+
+    @patch("tools.tirith_security.subprocess.run")
+    @patch("tools.tirith_security._load_security_config")
+    def test_fourth_consecutive_spawn_failure_still_blocks(self, mock_cfg, mock_run):
+        mock_cfg.return_value = {**_CFG, "tirith_fail_open": False}
+        mock_run.side_effect = OSError("binary gone")
+
+        verdicts = [check_command_security("echo probe") for _ in range(4)]
+
+        assert [v["action"] for v in verdicts] == ["block"] * 4
+        # Three real failures, then the breaker decides the fourth.
+        assert [v["decided_by"] for v in verdicts] == \
+            ["spawn_failure", "spawn_failure", "spawn_failure", "breaker"]
+        assert _tirith_mod._circuit_open is True
+        assert mock_run.call_count == 3  # the breaker short-circuited the 4th spawn
+
+    @patch("tools.tirith_security.subprocess.run")
+    @patch("tools.tirith_security._load_security_config")
+    def test_fail_open_transient_window_allows_inside_the_window(self, mock_cfg, mock_run):
+        """The default policy is unchanged: the breaker still keeps a broken binary
+        from hanging every tool call, and its summary is what callers already show."""
+        mock_cfg.return_value = dict(_CFG)  # tirith_fail_open: True
+        mock_run.side_effect = OSError("binary gone")
+
+        verdicts = [check_command_security("echo probe") for _ in range(4)]
+
+        assert [v["action"] for v in verdicts] == ["allow"] * 4
+        assert verdicts[-1]["decided_by"] == "breaker"
+        assert verdicts[-1]["summary"] == "tirith disabled (circuit breaker)"
+        assert mock_run.call_count == 3
+
+
+class TestVerdictProvenance:
+    """An allow from a real scan, an allow because tirith is off, and an allow from
+    the breaker must not be the same value in a record (#562)."""
+
+    @patch("tools.tirith_security._load_security_config")
+    def test_disabled_names_its_branch(self, mock_cfg):
+        mock_cfg.return_value = {**_CFG, "tirith_enabled": False}
+        assert check_command_security("ls")["decided_by"] == "disabled"
+
+    @patch("tools.tirith_security.subprocess.run")
+    @patch("tools.tirith_security._load_security_config")
+    def test_a_real_scan_names_scan(self, mock_cfg, mock_run):
+        mock_cfg.return_value = dict(_CFG)
+        mock_run.return_value = _mock_run(0, _json_stdout())
+        assert check_command_security("ls")["decided_by"] == "scan"
+
+    @patch("tools.tirith_security._resolve_tirith_path", return_value=None)
+    @patch("tools.tirith_security._load_security_config")
+    def test_unresolved_path_names_its_branch(self, mock_cfg, mock_resolve):
+        mock_cfg.return_value = {**_CFG, "tirith_fail_open": False}
+        verdict = check_command_security("ls")
+        assert (verdict["action"], verdict["decided_by"]) == ("block", "unresolved_path")
+
+    @patch("tools.tirith_security.subprocess.run")
+    @patch("tools.tirith_security._load_security_config")
+    def test_timeout_names_its_branch(self, mock_cfg, mock_run):
+        mock_cfg.return_value = {**_CFG, "tirith_fail_open": False}
+        mock_run.side_effect = subprocess.TimeoutExpired(cmd="tirith", timeout=5)
+        verdict = check_command_security("ls")
+        assert (verdict["action"], verdict["decided_by"]) == ("block", "timeout")
+
+    @patch("tools.tirith_security.subprocess.run")
+    @patch("tools.tirith_security._load_security_config")
+    def test_unknown_exit_names_its_branch(self, mock_cfg, mock_run):
+        mock_cfg.return_value = {**_CFG, "tirith_fail_open": False}
+        mock_run.return_value = _mock_run(7, "")
+        verdict = check_command_security("ls")
+        assert (verdict["action"], verdict["decided_by"]) == ("block", "unknown_exit")
+
+    @patch("tools.tirith_security._load_security_config")
+    def test_every_verdict_carries_decided_by(self, mock_cfg):
+        """No exit may return a verdict without provenance — the field is the contract."""
+        mock_cfg.return_value = {**_CFG, "tirith_enabled": False}
+        assert set(check_command_security("ls")) >= {"action", "findings", "summary", "decided_by"}

@@ -72,7 +72,9 @@ _resolved_path_by_home: dict[str, str] = {}
 # early, which is harmless, and matches the mcp_tool.py error counters rather than the locked _warn_once
 # pattern. _breaker_lock guards ONLY the half-open claim (TTL check + timestamp re-arm, nanoseconds); it is
 # never held across the subprocess probe, so it cannot reintroduce the #41400 hang. Claiming re-arms
-# _circuit_open_at first, so concurrent callers see a fresh TTL and stay fail-open: one probe per TTL window.
+# _circuit_open_at first, so concurrent callers see a fresh TTL and stay on the breaker's failure path:
+# one probe per TTL window. The breaker consults tirith_fail_open like every other failure exit — under
+# fail-closed it blocks instead of allowing unscanned commands (see check_command_security; #562).
 _CRASH_LIMIT = 3
 _CIRCUIT_RETRY_S = 300  # half-open probe interval (seconds)
 _crash_count: int = 0
@@ -496,18 +498,33 @@ _EMOJI_PRESENTATION_BASE_RANGES = (
     (0x303D, 0x303D), (0x3297, 0x3297), (0x3299, 0x3299), (0x1F000, 0x1FAFF))
 
 
-def _verdict(action: str, summary: str = "", findings: list | None = None) -> dict:
-    return {"action": action, "findings": [] if findings is None else findings, "summary": summary}
+def _verdict(action: str, summary: str = "", findings: list | None = None,
+             decided_by: str = "scan") -> dict:
+    """A scan verdict, carrying the branch that decided it.
+
+    ``decided_by`` is ``scan`` when the scanner actually ran, otherwise the
+    failure exit that short-circuited it (``disabled``, ``unsupported``,
+    ``breaker``, ``unresolved_path``, ``spawn_failure``, ``timeout``,
+    ``unknown_exit``). Without it an allow from a real scan, an allow because
+    tirith is disabled, and an allow from the circuit breaker are the same value
+    in every record we keep (#562).
+    """
+    return {"action": action, "findings": [] if findings is None else findings,
+            "summary": summary, "decided_by": decided_by}
 
 
-def _fail(fail_open: bool, open_summary: str, closed_summary: str) -> dict:
-    return _verdict("allow", open_summary) if fail_open else _verdict("block", closed_summary)
+def _fail(fail_open: bool, open_summary: str, closed_summary: str,
+          *, decided_by: str = "failure") -> dict:
+    if fail_open:
+        return _verdict("allow", open_summary, decided_by=decided_by)
+    return _verdict("block", closed_summary, decided_by=decided_by)
 
 
-def _crash(fail_open: bool, open_summary: str, closed_summary: str) -> dict:
+def _crash(fail_open: bool, open_summary: str, closed_summary: str,
+           *, decided_by: str = "crash") -> dict:
     """An operational failure: count it toward the circuit breaker, then fail open/closed."""
     _record_tirith_crash()
-    return _fail(fail_open, open_summary, closed_summary)
+    return _fail(fail_open, open_summary, closed_summary, decided_by=decided_by)
 
 
 def check_command_security(command: str) -> dict:
@@ -520,26 +537,33 @@ def check_command_security(command: str) -> dict:
     except TirithConfigurationError:
         return configuration_error_result()
     if not cfg["tirith_enabled"]:
-        return _verdict("allow")
-    # Circuit breaker: if tirith has crashed _CRASH_LIMIT times in a row, stop trying and fail open (issue
-    # #41400). After _CIRCUIT_RETRY_S the breaker half-opens: exactly one caller claims the probe slot —
-    # claiming re-arms _circuit_open_at under _breaker_lock, so concurrent callers see a fresh TTL and stay
-    # fail-open — and falls through to a real scan below.
+        return _verdict("allow", decided_by="disabled")
+    # Circuit breaker: if tirith has crashed _CRASH_LIMIT times in a row, stop spawning it for
+    # _CIRCUIT_RETRY_S (issue #41400 — a broken binary must not hang every tool call). The breaker is
+    # itself a failure, so it goes through the same failure policy as every other one: with
+    # tirith_fail_open: false it BLOCKS rather than silently running unscanned commands for the TTL
+    # window (#562). After _CIRCUIT_RETRY_S the breaker half-opens: exactly one caller claims the probe
+    # slot — claiming re-arms _circuit_open_at under _breaker_lock, so concurrent callers see a fresh
+    # TTL and stay on the failure path — and falls through to a real scan below.
     if _circuit_open:
         with _breaker_lock:
             if _circuit_open and time.monotonic() - _circuit_open_at < _CIRCUIT_RETRY_S:
-                return _verdict("allow", "tirith disabled (circuit breaker)")
+                return _fail(cfg["tirith_fail_open"],
+                             "tirith disabled (circuit breaker)",
+                             "tirith disabled (circuit breaker, fail-closed)",
+                             decided_by="breaker")
             if _circuit_open:  # TTL expired: claim the single-flight probe slot for this window
                 _circuit_open_at = time.monotonic()
                 logger.info("tirith circuit breaker half-open: probing after %ds", _CIRCUIT_RETRY_S)
     # No binary for this platform, ever: skip the resolver so we never spawn.
     if not is_platform_supported():
-        return _verdict("allow")
+        return _verdict("allow", decided_by="unsupported")
     tirith_path = _resolve_tirith_path(cfg["tirith_path"])
     timeout, fail_open = cfg["tirith_timeout"], cfg["tirith_fail_open"]
     if tirith_path is None:
         _warn_once("tirith_path_none", "tirith path resolved to None; scanning disabled")
-        return _fail(fail_open, "tirith path unavailable", "tirith path unavailable (fail-closed)")
+        return _fail(fail_open, "tirith path unavailable", "tirith path unavailable (fail-closed)",
+                     decided_by="unresolved_path")
     try:
         result = subprocess.run(
             [tirith_path, "check", "--json", "--non-interactive", "--shell", "posix", "--", command],
@@ -550,16 +574,18 @@ def check_command_security(command: str) -> dict:
         # so each failure mode surfaces once, not per command.
         _warn_once(f"tirith_spawn_failed:{type(exc).__name__}:{getattr(exc, 'errno', '')}",
                    "tirith spawn failed: %s", exc)
-        return _crash(fail_open, f"tirith unavailable: {exc}", f"tirith spawn failed (fail-closed): {exc}")
+        return _crash(fail_open, f"tirith unavailable: {exc}",
+                      f"tirith spawn failed (fail-closed): {exc}", decided_by="spawn_failure")
     except subprocess.TimeoutExpired:
         _warn_once(f"tirith_timeout:{timeout}", "tirith timed out after %ds", timeout)
-        return _crash(fail_open, f"tirith timed out ({timeout}s)", "tirith timed out (fail-closed)")
+        return _crash(fail_open, f"tirith timed out ({timeout}s)", "tirith timed out (fail-closed)",
+                      decided_by="timeout")
     exit_code = result.returncode
     if (action := _EXIT_ACTIONS.get(exit_code)) is None:
         # Unknown exit code (includes signal-killed, e.g. -11): respect fail_open.
         logger.warning("tirith returned unexpected exit code %d", exit_code)
         return _crash(fail_open, f"tirith exit code {exit_code} (fail-open)",
-                      f"tirith exit code {exit_code} (fail-closed)")
+                      f"tirith exit code {exit_code} (fail-closed)", decided_by="unknown_exit")
     # Any completed scan (allow/block/warn) proves the binary is healthy: clear the streak and close the
     # breaker. This is the half-open probe's recovery path, and it also fixes the streak never resetting on
     # block/warn verdicts.
