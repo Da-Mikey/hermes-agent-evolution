@@ -118,17 +118,37 @@ def _close_stdio():
             os.close(null)
 
 
+def _report(control, exc):
+    """Name a startup failure on the control socket before exiting (#556).
+
+    The owner's own stderr is the workload's stderr pipe — the caller merges it into
+    stdout — so a traceback written there is captured by nothing, which is why every
+    recorded event carried ``supervisor_stderr_tail: ""``. The control socket belongs to
+    this handshake and to nothing else. A parent built before this line treats it as a
+    non-READY handshake line, i.e. the failure it already was.
+    """
+    with contextlib.suppress(Exception):
+        detail = f"{type(exc).__name__}: {exc}".replace("\n", " ")[:300]
+        control.sendall(f"ERROR {detail}\n".encode())
+
+
 def main():
     control = socket.socket(fileno=int(sys.argv[1]))
     control.settimeout(5)
-    # Darwin gateway spawn shims have historically dropped start_new_session.
-    os.setsid()  # windows-footgun: ok — launched only on POSIX
-    group = _owned_group()
-    if group is None:
-        raise RuntimeError("private process group unavailable")
-    # A caught handler resets to default on exec; SIG_IGN would leak to bash.
-    signal.signal(signal.SIGTERM, lambda *_: None)
-    signal.signal(signal.SIGINT, lambda *_: None)
+    try:
+        # Darwin gateway spawn shims have historically dropped start_new_session.
+        os.setsid()  # windows-footgun: ok — launched only on POSIX
+        group = _owned_group()
+        if group is None:
+            raise RuntimeError("private process group unavailable")
+        # A caught handler resets to default on exec; SIG_IGN would leak to bash.
+        signal.signal(signal.SIGTERM, lambda *_: None)
+        signal.signal(signal.SIGINT, lambda *_: None)
+    except BaseException as exc:
+        # Including a dead cwd: nothing is dispatched yet, so this is the pre-READY
+        # window and the parent is free to replay it once.
+        _report(control, exc)
+        raise
     control.sendall(b"READY\n")
     if control.recv(1) != b"S":
         return 1
