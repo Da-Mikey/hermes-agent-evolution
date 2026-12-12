@@ -58,6 +58,10 @@ class SubagentLaunchRequest:
     correlation_id: Optional[str] = None
     metadata: Mapping[str, Any] = dataclasses.field(default_factory=dict)
     timeout_seconds: Optional[float] = None
+    # Opt-in inheritance of the parent's MCP toolsets for a narrowed child (#563). An explicit
+    # allowed_toolsets tuple is now honoured exactly; pass True to restore the old widening, which
+    # the operator can still veto with delegation.inherit_mcp_toolsets.
+    inherit_mcp: Optional[bool] = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -261,6 +265,7 @@ class SubagentLifecycleService:
             task_index=0, goal=request.goal, context=request.context,
             toolsets=list(request.allowed_toolsets) if request.allowed_toolsets else None,
             model=request.model, max_iterations=DEFAULT_MAX_ITERATIONS, task_count=1, parent_agent=parent, role=request.role,
+            inherit_mcp=request.inherit_mcp,
         )
         subagent_id = str(getattr(child, "_subagent_id", "") or "")
         if not subagent_id:

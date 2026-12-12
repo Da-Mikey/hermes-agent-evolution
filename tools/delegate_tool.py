@@ -719,6 +719,7 @@ def _build_child_agent(
     routing_cfg: Optional[Dict[str, Any]] = None,
     role: str = "leaf",
     team: Optional[Dict[str, Any]] = None,
+    inherit_mcp: Optional[bool] = None,
 ):
     import uuid as _uuid
     from run_agent import AIAgent
@@ -732,7 +733,9 @@ def _build_child_agent(
     parent_subagent_id = getattr(parent_agent, "_subagent_id", None)
 
     delegation_cfg = _load_config()
-    child_toolsets, child_disabled_toolsets = _resolve_child_toolsets(parent_agent, toolsets, effective_role)
+    child_toolsets, child_disabled_toolsets = _resolve_child_toolsets(
+        parent_agent, toolsets, effective_role, inherit_mcp=inherit_mcp
+    )
 
     # Capability auto-addition (#1369, #126, #3093)
     if child_toolsets is not None:

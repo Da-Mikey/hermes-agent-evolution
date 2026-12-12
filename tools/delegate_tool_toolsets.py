@@ -76,14 +76,23 @@ def _blocked_toolsets_for_role(role: str) -> List[str]:
     )
 
 def _resolve_child_toolsets(
-    parent_agent, toolsets: Optional[List[str]], effective_role: str
+    parent_agent, toolsets: Optional[List[str]], effective_role: str,
+    inherit_mcp: Optional[bool] = None,
 ) -> tuple[List[str], List[str]]:
     """``(enabled_toolsets, disabled_toolsets)`` for a child. Children never gain tools the parent lacks: explicit
     ``toolsets`` are intersected with the parent's (composite-expanded) set, else the parent's enabled set is
     inherited. Blocked tools are stripped twice — whole blocked toolsets here, and exact one-tool deny toolsets via
     ``disabled_toolsets`` so blocked names inside mixed bundles (hermes-cli) are subtracted AFTER composite
     expansion and survive registry refreshes. Orchestrators get ``delegation`` re-added unconditionally
-    (role-granted, not inherited)."""
+    (role-granted, not inherited).
+
+    MCP toolsets are the one exception that used to undo the narrowing (#563): they were appended
+    *after* the intersection, so a child explicitly narrowed to ``["file"]`` silently regained every
+    MCP toolset the parent held — the largest capability surface on the box. An explicit list now
+    means an explicit list: MCP is re-added only when the caller opts in with ``inherit_mcp=True``,
+    and only while the operator's ``delegation.inherit_mcp_toolsets`` master switch is on. Omitting
+    ``toolsets`` entirely still inherits the parent wholesale, MCP included.
+    """
     # enabled_toolsets=None means "all tools", so derive from loaded tool names.
     parent_enabled = getattr(parent_agent, "enabled_toolsets", None)
     if parent_enabled is not None:
@@ -99,7 +108,11 @@ def _resolve_child_toolsets(
     if toolsets:
         expanded_parent = _expand_parent_toolsets(parent_toolsets)
         child_toolsets = [t for t in toolsets if t in expanded_parent]
-        if _get_inherit_mcp_toolsets():
+        # An explicit list means an explicit list (#563). This re-add used to run for every narrowed
+        # child, silently restoring the MCP surface the caller had just removed. It is now opt-in per
+        # call and still subject to the operator's delegation.inherit_mcp_toolsets master switch, so
+        # a plugin cannot widen itself upward past the operator.
+        if inherit_mcp is True and _get_inherit_mcp_toolsets():
             # Append any parent MCP toolsets missing from the narrowed child.
             child_toolsets += [
                 name for name in sorted(parent_toolsets) if _is_mcp_toolset_name(name) and name not in child_toolsets
