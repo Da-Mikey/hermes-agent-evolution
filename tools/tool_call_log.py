@@ -59,18 +59,29 @@ class NonAtomicToolSpec:
     name: str
     semantic_fields: tuple[str, ...] = ()
     noise_fields: tuple[str, ...] = ()
+    # ``risk`` — how bad a duplicate execution is: "high" for an action that
+    # cannot be undone at all (a sent email, a shell command), "medium" for one
+    # that is recoverable only inside a git working tree.
+    risk: str = "high"
+    # ``undo`` — how the effect can be reversed, or None when it cannot.
+    # "git" means the file-level effect is recoverable while inside a repo.
+    undo: Optional[str] = None
 
 
 def register_non_atomic_tool(
     name: str,
     semantic_fields: tuple[str, ...] = (),
     noise_fields: tuple[str, ...] = (),
+    risk: str = "high",
+    undo: Optional[str] = None,
 ) -> None:
     """Register a tool as non-atomic (irreversible side effect)."""
     spec = NonAtomicToolSpec(
         name=name,
         semantic_fields=tuple(f.lower() for f in semantic_fields),
         noise_fields=tuple(f.lower() for f in noise_fields),
+        risk=risk,
+        undo=undo,
     )
     NON_ATOMIC_TOOLS[name.lower()] = spec
 
@@ -101,6 +112,63 @@ register_non_atomic_tool(
     "stripe__create_payment",
     semantic_fields=("amount", "currency", "customer", "description"),
     noise_fields=("idempotency_key", "request_id", "nonce"),
+)
+
+# ── Built-in (non-MCP) tools with real-world effects (#568) ─────────────
+#
+# The five MCP entries above cover families this host mostly does not install.
+# These are the tools the agent actually calls, and each can leave the host in
+# a state no restore can recover: a shell command that moved a file outside a
+# repo, a write into ~/.ssh, a cron job that now runs every night. Recorded so
+# an unrecorded irreversible call becomes visible instead of assumed absent.
+register_non_atomic_tool(
+    "terminal",
+    semantic_fields=("command", "workdir"),
+    noise_fields=("timeout", "background", "notify", "heartbeat", "pty"),
+    risk="high",
+    undo=None,
+)
+register_non_atomic_tool(
+    "write_file",
+    semantic_fields=("path", "content"),
+    risk="medium",
+    undo="git",
+)
+register_non_atomic_tool(
+    "patch",
+    semantic_fields=("path", "old_string", "new_string", "replace_all"),
+    risk="medium",
+    undo="git",
+)
+register_non_atomic_tool(
+    "skill_manage",
+    semantic_fields=("action", "name", "content", "path"),
+    risk="medium",
+    undo="git",
+)
+register_non_atomic_tool(
+    "cronjob",
+    semantic_fields=("action", "job_id", "name", "prompt", "schedule", "enabled"),
+    noise_fields=("deliver",),
+    risk="medium",
+    undo=None,
+)
+# The surfaced name of the cron tool is ``cronjob_manage`` (model_tools maps
+# the legacy ``cronjob`` alias onto it); both are registered so a dispatch
+# under either name is recorded.
+register_non_atomic_tool(
+    "cronjob_manage",
+    semantic_fields=("action", "job_id", "name", "prompt", "schedule", "enabled"),
+    noise_fields=("deliver",),
+    risk="medium",
+    undo=None,
+)
+register_non_atomic_tool(
+    "delegate_task",
+    semantic_fields=("goal", "tasks", "context"),
+    noise_fields=("memory_briefing",),
+    risk="medium",
+    undo=None,
 )
 
 # Generic noise-field suffixes — any field matching these is noise regardless
@@ -237,6 +305,9 @@ class ToolCallLog:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._entries: Dict[str, LoggedToolCall] = {}
+        # #568 — a write that failed is itself a fact worth keeping. Kept apart
+        # from _entries so a failure can never be mistaken for a recorded call.
+        self._failures: List[Dict[str, Any]] = []
 
     def record(
         self,
@@ -289,9 +360,52 @@ class ToolCallLog:
         with self._lock:
             return list(self._entries.values())
 
+    def record_failed(
+        self,
+        tool_name: str,
+        arguments: Dict[str, Any],
+        error: Any,
+    ) -> Dict[str, Any]:
+        """Record that a non-atomic call could NOT be written to the ledger.
+
+        This is a ledger **gap**, not a call record: the call may have run and
+        left no trace. Kept in a separate list so it can never be read as
+        "nothing happened", and logged at WARNING so it reaches the trail.
+
+        Never raises — it is called from an ``except`` handler.
+        """
+        failure = {
+            "tool_name": tool_name,
+            "arguments": dict(arguments or {}),
+            "error": f"{type(error).__name__}: {error}",
+            "recorded_at": datetime.now(timezone.utc).isoformat(),
+        }
+        with self._lock:
+            self._failures.append(failure)
+            count = len(self._failures)
+        logger.warning(
+            "tool_call_log: FAILED to record non-atomic call %r (%s) — "
+            "an irreversible call may be untraced (ledger gap #%d)",
+            tool_name,
+            failure["error"],
+            count,
+        )
+        return failure
+
+    @property
+    def failure_count(self) -> int:
+        """Number of writes to this ledger that failed (trail gaps)."""
+        with self._lock:
+            return len(self._failures)
+
+    def failures(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return list(self._failures)
+
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
+            self._failures.clear()
 
 
 def _digest_result(result: Any) -> Optional[str]:
@@ -368,3 +482,46 @@ def reset_default_log() -> ToolCallLog:
     log = get_default_log()
     log.clear()
     return log
+
+
+# ── Dispatch-path recording (#2236, hardened by #568) ────────────────────
+
+
+def record_failure(tool_name: str, arguments: Dict[str, Any], error: Any) -> None:
+    """Record a ledger write that failed. Never raises.
+
+    Resolves the default log through the module global so a test can patch
+    ``tools.tool_call_log.get_default_log`` and see the failure land.
+    """
+    try:
+        get_default_log().record_failed(tool_name, arguments, error)
+    except Exception:  # pragma: no cover — the logger is the last resort
+        logger.warning(
+            "tool_call_log: could not record a ledger failure for %r: %s",
+            tool_name,
+            error,
+            exc_info=True,
+        )
+
+
+def record_dispatch(tool_name: str, arguments: Dict[str, Any]) -> bool:
+    """Record a dispatched call when the tool is non-atomic. Never raises.
+
+    Returns True when the call was written to the ledger, False for an atomic
+    tool or when the write failed. A failed write is itself recorded (see
+    :func:`record_failure`) so an unrecorded irreversible call leaves a trace
+    instead of vanishing into a bare ``except: pass``.
+
+    Only the call is recorded here, without a result — so ``result_digest``
+    stays ``None`` and :func:`replay_or_fork` will not replay it. Registering
+    high-frequency tools (``terminal``, ``write_file``) therefore cannot
+    suppress a legitimate repeat execution.
+    """
+    try:
+        if not is_non_atomic(tool_name):
+            return False
+        get_default_log().record(tool_name, arguments)
+        return True
+    except Exception as exc:
+        record_failure(tool_name, arguments, exc)
+        return False
