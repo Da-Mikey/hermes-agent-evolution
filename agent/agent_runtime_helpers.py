@@ -2571,13 +2571,15 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
             except Exception:
                 pass
             # #2236 — record non-atomic tool calls in the live dispatch path.
-            # Late-import the facade so ``patch("tools.tool_call_log.get_default_log")`` hits.
+            # #568 — the write is delegated to record_dispatch, which logs a
+            # failure instead of swallowing it: a bare ``except: pass`` here
+            # turned a failed ledger write into an invisible irreversible call.
             try:
-                from tools.tool_call_log import get_default_log, is_non_atomic
-                if is_non_atomic(function_name):
-                    get_default_log().record(function_name, next_args)
+                from tools.tool_call_log import record_dispatch
+
+                record_dispatch(function_name, next_args)
             except Exception:
-                pass
+                logger.debug("tool_call_log unavailable in dispatch", exc_info=True)
             dispatch_kwargs = dict(
                 tool_call_id=tool_call_id, session_id=agent.session_id or "",
                 turn_id=getattr(agent, "_current_turn_id", "") or "",
