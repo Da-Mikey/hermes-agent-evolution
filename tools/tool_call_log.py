@@ -279,6 +279,138 @@ def infer_idempotency_key(tool_name: str, arguments: Dict[str, Any]) -> str:
     return f"{tool_name.lower()}:{digest[:16]}"
 
 
+# ── Retention bounds (#573) ─────────────────────────────────────────────
+#
+# The ledger outlives any single turn: the default log is a process-wide
+# singleton and the gateway process runs for days. Two slow costs follow from
+# an unbounded log, neither visible in CI:
+#
+# - **growth** O(uptime) instead of O(cap) — ~950 recorded calls/day, no
+#   eviction and no production clear path;
+# - **retention of the payload text** — `record()` stores the arguments
+#   verbatim, so a `write_file` body or a `terminal` command line that carries
+#   a token inline sits in process memory for the life of the process.
+#
+# So the entry count is capped (oldest first) and every retained value is a
+# bounded *preview*. Nothing that identifies the call is lost: the idempotency
+# key is computed from the full arguments before truncation, and
+# ``arguments_digest`` carries a digest of the full payload — so two calls that
+# differ only beyond the preview remain distinguishable.
+MAX_ENTRIES = 2048
+MAX_FAILURES = 256
+MAX_VALUE_CHARS = 512
+MAX_PREVIEW_ITEMS = 8
+MAX_PREVIEW_DEPTH = 3
+
+# Resolved lazily by _resolve_redactor() — agent.redact is not imported at
+# module load, so this module stays importable from anywhere in the tree.
+_REDACT_FN: Any = None
+_REDACT_RESOLVED = False
+
+
+def _digest_payload(arguments: Optional[Dict[str, Any]]) -> str:
+    """Digest of the FULL argument payload, taken before any truncation.
+
+    Identity survives truncation because this is computed on the whole
+    payload: two calls whose text differs only past ``MAX_VALUE_CHARS`` get
+    different digests even though their previews match.
+    """
+    try:
+        payload = json.dumps(arguments or {}, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        payload = repr(arguments)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def _resolve_redactor() -> Any:
+    """Resolve the project redactor once, without a module-load import cycle."""
+    global _REDACT_FN, _REDACT_RESOLVED
+    if not _REDACT_RESOLVED:
+        _REDACT_RESOLVED = True
+        try:
+            from agent.redact import redact_sensitive_text as _fn
+
+            _REDACT_FN = _fn
+        except Exception:  # pragma: no cover — module broken or mid-import
+            _REDACT_FN = None
+    return _REDACT_FN
+
+
+def _preview_text(text: str) -> str:
+    """Redact known secret shapes, then bound the length.
+
+    Redaction runs **before** truncation: cutting first can slice a token so
+    that no pattern matches the remainder, leaving a usable prefix in memory —
+    and a short command is under the limit anyway, so truncation alone would
+    keep a short secret whole (which is how this was found).
+
+    Fails closed. If the redactor cannot be resolved or raises, the text is
+    dropped rather than retained raw: the ledger keeps the idempotency key and
+    the payload digest, which are all anything reads it for.
+    """
+    redact = _resolve_redactor()
+    if redact is None:
+        return "<redactor-unavailable: value not retained>"
+    try:
+        text = redact(text, force=True)
+    except Exception:
+        return "<redaction-failed: value not retained>"
+    if len(text) <= MAX_VALUE_CHARS:
+        return text
+    return text[:MAX_VALUE_CHARS] + f"…[+{len(text) - MAX_VALUE_CHARS} chars]"
+
+
+def _preview(value: Any, depth: int = 0) -> Any:
+    """Return a bounded, JSON-safe copy of ``value``.
+
+    A cut value says how much was dropped (``…[+N chars]`` / ``+N more
+    items``). That marker is the point: a preview that reads as the whole
+    payload is exactly the failure this guards against.
+    """
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return _preview_text(value)
+    if isinstance(value, (bytes, bytearray)):
+        return _preview(bytes(value).decode("utf-8", "replace"), depth)
+    if depth >= MAX_PREVIEW_DEPTH:
+        return f"<{type(value).__name__} nested deeper than {MAX_PREVIEW_DEPTH}>"
+    if isinstance(value, dict):
+        items = list(value.items())
+        out: Dict[str, Any] = {
+            str(k): _preview(v, depth + 1) for k, v in items[:MAX_PREVIEW_ITEMS]
+        }
+        if len(items) > MAX_PREVIEW_ITEMS:
+            marker = "__truncated__"
+            while marker in out:
+                marker = "_" + marker
+            out[marker] = f"+{len(items) - MAX_PREVIEW_ITEMS} more items"
+        return out
+    if isinstance(value, (list, tuple, set, frozenset)):
+        seq = list(value)
+        out_list = [_preview(v, depth + 1) for v in seq[:MAX_PREVIEW_ITEMS]]
+        if len(seq) > MAX_PREVIEW_ITEMS:
+            out_list.append(f"…+{len(seq) - MAX_PREVIEW_ITEMS} more items")
+        return out_list
+    try:
+        text = str(value)
+    except Exception:  # a __str__ that raises must not break the ledger
+        return f"<{type(value).__name__} unprintable>"
+    return _preview(text, depth)
+
+
+def _preview_arguments(arguments: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Bounded copy of an argument dict — never the full payload text."""
+    return {str(k): _preview(v) for k, v in (arguments or {}).items()}
+
+
+def _preview_classified(classified: ClassifiedFields) -> ClassifiedFields:
+    return ClassifiedFields(
+        semantic=_preview_arguments(classified.semantic),
+        noise=_preview_arguments(classified.noise),
+    )
+
+
 # ── Tool-call log ────────────────────────────────────────────────────────
 
 
@@ -292,22 +424,62 @@ class LoggedToolCall:
     classified: ClassifiedFields
     recorded_at: str
     result_digest: Optional[str] = None  # set when the result is observed
+    # #573 — digest of the full pre-truncation payload. ``arguments`` is a
+    # bounded preview, so this is what still tells two look-alike calls apart.
+    arguments_digest: Optional[str] = None
 
 
 class ToolCallLog:
-    """Thread-safe append-only log of non-atomic tool calls.
+    """Thread-safe append-only *bounded* log of non-atomic tool calls.
 
     The log is keyed by idempotency key so a restore-time lookup can answer
     "has this exact intent already executed?" in O(1). Slice B consults this
     to replay-or-fork.
+
+    Both stores are capped (``max_entries`` / ``max_failures``), evicting the
+    oldest first, so the ledger's footprint is O(cap) rather than O(uptime)
+    in a process that must stay up for days (#573).
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        max_entries: int = MAX_ENTRIES,
+        max_failures: int = MAX_FAILURES,
+    ) -> None:
+        if max_entries < 1:
+            raise ValueError("max_entries must be >= 1")
+        if max_failures < 1:
+            raise ValueError("max_failures must be >= 1")
         self._lock = threading.Lock()
         self._entries: Dict[str, LoggedToolCall] = {}
         # #568 — a write that failed is itself a fact worth keeping. Kept apart
         # from _entries so a failure can never be mistaken for a recorded call.
         self._failures: List[Dict[str, Any]] = []
+        self._max_entries = max_entries
+        self._max_failures = max_failures
+        self._evicted = 0
+
+    def _trim_locked(self, store: Any, limit: int) -> None:
+        """Evict the oldest items of ``store`` until it fits ``limit``."""
+        overflow = len(store) - limit
+        if overflow <= 0:
+            return
+        if isinstance(store, dict):
+            for _ in range(overflow):
+                del store[next(iter(store))]
+        else:
+            del store[:overflow]
+        self._evicted += overflow
+
+    @property
+    def evicted_count(self) -> int:
+        """Number of entries dropped to stay inside the cap (since start)."""
+        with self._lock:
+            return self._evicted
+
+    @property
+    def max_entries(self) -> int:
+        return self._max_entries
 
     def record(
         self,
@@ -320,6 +492,10 @@ class ToolCallLog:
         Returns the :class:`LoggedToolCall`. If the same idempotency key
         already exists, the existing entry is preserved (first-writer-wins)
         and its ``result_digest`` is updated if a ``result`` is supplied.
+
+        The stored ``arguments`` are a bounded preview (#573); the identity of
+        the call still rests on the idempotency key and ``arguments_digest``,
+        both computed from the full arguments.
         """
         if not is_non_atomic(tool_name):
             # Atomic tools are never logged — replay is harmless.
@@ -329,9 +505,10 @@ class ToolCallLog:
         key = infer_idempotency_key(tool_name, arguments)
         entry = LoggedToolCall(
             tool_name=tool_name,
-            arguments=dict(arguments or {}),
+            arguments=_preview_arguments(arguments),
+            arguments_digest=_digest_payload(arguments),
             idempotency_key=key,
-            classified=classified,
+            classified=_preview_classified(classified),
             recorded_at=datetime.now(timezone.utc).isoformat(),
             result_digest=_digest_result(result),
         )
@@ -342,6 +519,7 @@ class ToolCallLog:
                     existing.result_digest = entry.result_digest
                 return existing
             self._entries[key] = entry
+            self._trim_locked(self._entries, self._max_entries)
         return entry
 
     def lookup(
@@ -373,15 +551,21 @@ class ToolCallLog:
         "nothing happened", and logged at WARNING so it reaches the trail.
 
         Never raises — it is called from an ``except`` handler.
+
+        The retained ``arguments`` are a bounded preview and the list itself is
+        capped (#573): a failure IN the recorder can repeat on every call, so
+        an unbounded gap list would be the ledger's own leak.
         """
         failure = {
             "tool_name": tool_name,
-            "arguments": dict(arguments or {}),
-            "error": f"{type(error).__name__}: {error}",
+            "arguments": _preview_arguments(arguments),
+            "arguments_digest": _digest_payload(arguments),
+            "error": _preview(f"{type(error).__name__}: {error}"),
             "recorded_at": datetime.now(timezone.utc).isoformat(),
         }
         with self._lock:
             self._failures.append(failure)
+            self._trim_locked(self._failures, self._max_failures)
             count = len(self._failures)
         logger.warning(
             "tool_call_log: FAILED to record non-atomic call %r (%s) — "
