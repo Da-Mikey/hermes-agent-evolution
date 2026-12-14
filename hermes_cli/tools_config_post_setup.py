@@ -35,6 +35,7 @@ def _ensure_browser_use_cli(*, verbose_hints: bool = False) -> None:
     MANAGED-FIRST: a browser-use on the user's PATH does NOT satisfy this check — only the
     Hermes-managed ``$HERMES_HOME/bin`` copy does."""
     _print_info("    Ensuring browser-use CLI (managed install)...")
+    from tools.browser_use_cli import BROWSER_USE_CLI_VERSION
     try:
         from tools.browser_use_cli import install_cli
         ok, message = install_cli()
@@ -46,7 +47,7 @@ def _ensure_browser_use_cli(*, verbose_hints: bool = False) -> None:
         for line in str(message).splitlines():
             _print_warning(f"    {line[:200]}")
         _print_info("    Falling back to zero-install runs via `uvx browser-use`" if shutil.which("uvx")
-                    else "    Install manually: uv tool install browser-use  (https://docs.astral.sh/uv/)")
+                    else f"    Install manually: uv tool install browser-use=={BROWSER_USE_CLI_VERSION}  (https://docs.astral.sh/uv/)")
     if verbose_hints:
         _info_lines("Local Chrome needs remote debugging: chrome://inspect/#remote-debugging",
                     "Cloud browsers: browser-use auth login  (or set BROWSER_USE_API_KEY)")
