@@ -34,6 +34,14 @@ The threshold defaults to 70 — deliberately conservative, per the issue's
 no self-assessed confidence: such a result lands in Refine, not Accept, so an
 un-assessed stage is never silently trusted.
 
+That 50 is a *placeholder*, not a measurement, and a boundary that always leans
+on it records the same 50 forever — which is exactly what
+``evolution/stage_gate.jsonl`` did in 124 of 124 rows (#571).  :func:`score_confidence`
+is the antidote: it derives the number from axes that can be measured (evidence
+completeness, input freshness, schema validity), so a boundary's confidence
+moves when its inputs move, and a constant is then a finding rather than an
+artefact of the default.
+
 Pure Python, no external dependencies, no side effects on import — matching the
 rest of ``evolution/lib``.
 """
@@ -42,6 +50,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -53,9 +62,12 @@ __all__ = [
     "RESTART",
     "CANNOT_DETERMINE",
     "DEFAULT_CONFIDENCE_THRESHOLD",
+    "FRESHNESS_AXIS_SHARE",
+    "DEFAULT_MAX_EVIDENCE_AGE_HOURS",
     "RESTART_RATE_ALERT_THRESHOLD",
     "GateDecision",
     "decide",
+    "score_confidence",
     "record_decision",
     "record_review_critic_verdict",
     "load_decisions",
@@ -82,6 +94,24 @@ DEFAULT_CONFIDENCE_THRESHOLD = 70
 #: with.  Either way it warrants investigation rather than silent looping
 #: (#1340).
 RESTART_RATE_ALERT_THRESHOLD = 0.25
+
+#: Completeness multiplies the score; freshness and validity split the remainder
+#: (#571).  A weighted *mean* cannot express this boundary's real failure: with
+#: the other two axes at 1.0, a mean stays above τ however the weights are set as
+#: soon as a missing input has to fail the gate on its own.  Multiplying is the
+#: honest shape — an input the stage never read scales down every claim made
+#: about it, and 2 of 3 sidecars cannot score as high as 3 of 3.
+#:
+#: Share of the remainder carried by freshness; validity takes the rest.  An
+#: even split, because a stale input and an empty input degrade a result the
+#: same way.
+FRESHNESS_AXIS_SHARE = 0.5
+
+#: How old the newest evidence may be before the freshness axis reaches 0.
+#: Two daily cycles: sidecars are written the evening before a morning triage
+#: (~13h old, perfectly current), so a one-day cadence must not read as stale —
+#: but if the pipeline skipped a day the input is no longer this cycle's.
+DEFAULT_MAX_EVIDENCE_AGE_HOURS = 48.0
 
 
 @dataclass
@@ -263,22 +293,148 @@ def decide(
     )
 
 
+# ── Confidence as a measurement, not a constant (#571) ──────────────────────
+# StageResult.wrap's 50 is a placeholder for "we have data, we did not assess
+# it". A boundary that never assesses therefore logs 50 forever: the live
+# ledger held 124 identical (local_triage, refine, 50, 70) rows while
+# retained_evidence took 93 distinct values, so fresh input produced a constant
+# output and "stuck for how long" had no answer. These functions replace the
+# constant with a number derived from things that can be measured, so the gate
+# can discriminate and a flat line becomes evidence of a real problem.
+
+
+def _share(numerator: float, denominator: float) -> float:
+    """Clamp a ratio into 0.0–1.0; a zero denominator scores 0.0."""
+    if denominator <= 0:
+        return 0.0
+    return max(0.0, min(1.0, numerator / denominator))
+
+
+def score_confidence(
+    evidence: list[str] | None,
+    *,
+    expected: int | None = None,
+    now: datetime | None = None,
+    max_age_hours: float = DEFAULT_MAX_EVIDENCE_AGE_HOURS,
+) -> tuple[int, dict[str, float | int]]:
+    """Derive ``(confidence, axes)`` from measurable properties of the evidence.
+
+    Three axes, each 0.0–1.0, composed into the 0–100 integer :func:`decide`
+    gates on:
+
+    ``evidence_completeness``
+        How many of the expected artifacts are actually on disk.  ``expected``
+        is what the stage *meant* to read (a caller that knows it wanted three
+        sidecars passes 3); it defaults to the number of pointers supplied, and
+        never drops below that, so a surplus pointer cannot score above 1.0.
+    ``input_freshness``
+        Linear falloff of the newest artifact's age to 0 at ``max_age_hours``.
+        A week-old sidecar that parses perfectly is still a stale read.
+    ``schema_validity``
+        Share of expected artifacts that are non-empty.  An empty file exists
+        but carries nothing, so it counts toward completeness and against
+        validity — the two axes disagreeing is itself the diagnosis.
+
+    The returned dict is the ledger's ``axes`` field.  It also carries
+    ``evidence_present`` / ``evidence_expected`` as integers, so a record says
+    "2 of 3" without the reader having to divide.
+
+    Composition is ``completeness × mean(freshness, validity)`` — see
+    :data:`FRESHNESS_AXIS_SHARE` for why completeness multiplies rather than
+    averages.  Worked examples at τ = 70: 3 of 3 present, 13h old, all
+    non-empty → 86 (accept); 2 of 3 → 58 (refine); 3 of 3 but two days stale →
+    50 (refine); nothing on disk → 0 (restart).
+
+    Reads the filesystem (``stat`` only — never file contents) and never
+    raises: an unreadable path counts as absent.
+    """
+    paths = [str(p).strip() for p in (evidence or []) if str(p or "").strip()]
+    denominator = max(len(paths), int(expected or 0), 1)
+
+    present = 0
+    valid = 0
+    newest_mtime: float | None = None
+    for raw in paths:
+        try:
+            st = Path(raw).stat()
+        except OSError:
+            continue
+        present += 1
+        if st.st_size > 0:
+            valid += 1
+        if newest_mtime is None or st.st_mtime > newest_mtime:
+            newest_mtime = st.st_mtime
+
+    if newest_mtime is None:
+        freshness = 0.0
+    else:
+        reference = (now or datetime.now(timezone.utc)).timestamp()
+        age_hours = max(0.0, (reference - newest_mtime) / 3600.0)
+        freshness = _share(max_age_hours - age_hours, max_age_hours)
+
+    axes: dict[str, float | int] = {
+        "evidence_completeness": round(_share(present, denominator), 3),
+        "input_freshness": round(freshness, 3),
+        "schema_validity": round(_share(valid, denominator), 3),
+        "evidence_present": present,
+        "evidence_expected": denominator,
+    }
+    weighted = float(axes["evidence_completeness"]) * (
+        FRESHNESS_AXIS_SHARE * float(axes["input_freshness"])
+        + (1.0 - FRESHNESS_AXIS_SHARE) * float(axes["schema_validity"])
+    )
+    return max(0, min(100, round(100 * weighted))), axes
+
+
 # ── Observability: per-boundary branch rates (#1340, slice C) ───────────────
 # A gate that nobody measures is a gate nobody can tune. decide() returns a
 # decision; these persist it and turn a cycle's worth of decisions into the two
 # rates the AREX loop is judged on, plus the alert flag.
 
 
-def record_decision(ledger_file: Path, decision: GateDecision) -> None:
+def _fallback_axes(decision: GateDecision) -> dict[str, float]:
+    """Coarse axes for a decision recorded without measured sub-scores.
+
+    Never empty: the ledger's shape contract (#571) is that every record says
+    *something* about why its confidence is what it is, even when the caller
+    has no measurement to offer.  Evidence retained at all is the one thing
+    every decision can be scored on without touching the filesystem.
+    """
+    return {"evidence_completeness": 1.0 if decision.retained_evidence else 0.0}
+
+
+def record_decision(
+    ledger_file: Path,
+    decision: GateDecision,
+    *,
+    axes: dict[str, float | int] | None = None,
+    now: datetime | None = None,
+) -> None:
     """Append one gate decision to the JSONL ledger.
+
+    Two fields beyond the decision itself (#571):
+
+    ``ts``
+        ISO-8601 UTC instant.  The ledger is append-only and was previously
+        orderable but not datable, so "how long has this stage been stuck?" was
+        unanswerable.  ``record_review_critic_verdict`` already stamps this;
+        branch decisions now match it.
+    ``axes``
+        The sub-scores behind ``confidence``.  A bare integer cannot be
+        diagnosed; with the axes, a 50 reads as "2 of 3 inputs, 5h old, 2
+        parse" and the next action is obvious.  Defaults to
+        :func:`_fallback_axes`, so no existing caller changes behaviour.
 
     Never raises: this is instrumentation attached to a live pipeline boundary,
     and losing a metrics line must not take the stage down with it.
     """
     try:
         ledger_file.parent.mkdir(parents=True, exist_ok=True)
+        record = decision.to_dict()
+        record["ts"] = (now or datetime.now(timezone.utc)).isoformat()
+        record["axes"] = dict(axes) if axes else _fallback_axes(decision)
         with open(ledger_file, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(decision.to_dict(), sort_keys=True) + "\n")
+            fh.write(json.dumps(record, sort_keys=True) + "\n")
     except OSError:
         pass
 
@@ -312,8 +468,6 @@ def record_review_critic_verdict(
     it is derived two-valued from ``verdict``.
     """
     try:
-        from datetime import datetime, timezone
-
         ledger_file.parent.mkdir(parents=True, exist_ok=True)
         measured_outcome = outcome or ("fail" if verdict == "rework" else "pass")
         with open(ledger_file, "a", encoding="utf-8") as fh:

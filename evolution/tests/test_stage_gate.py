@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+import os
+from datetime import datetime, timedelta, timezone
+
 from evolution.lib.stage_gate import (
     ACCEPT,
     CANNOT_DETERMINE,
@@ -332,3 +335,139 @@ class TestGateFlags:
 
         out = format_gate_rates(compute_gate_rates(self._recs(ACCEPT, RESTART)))
         assert "|" not in out
+
+
+class TestMeasuredConfidence:
+    """#571 — confidence must be a function of the inputs, not a constant.
+
+    The live ledger held 124 rows of ``(local_triage, refine, 50, 70)`` while
+    ``retained_evidence`` took 93 distinct values: fresh input, identical
+    output.  The 50 was ``StageResult.wrap``'s placeholder, so no run could ever
+    differ.  These tests fix a clock and vary the evidence, which the placeholder
+    could not distinguish.
+    """
+
+    NOW = datetime(2026, 12, 14, 8, 0, tzinfo=timezone.utc)
+
+    @staticmethod
+    def _score(*args, **kwargs):
+        # Imported here, not at module scope: on the base revision the name
+        # does not exist, and a module-level import would turn the whole file
+        # into a collection error instead of failing these tests alone.
+        from evolution.lib.stage_gate import score_confidence
+
+        return score_confidence(*args, **kwargs)
+
+    def _artifact(self, path, *, age_hours=1.0, text="{}"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        stamp = (self.NOW - timedelta(hours=age_hours)).timestamp()
+        os.utime(path, (stamp, stamp))
+        return str(path)
+
+    def test_different_completeness_produces_different_confidence(self, tmp_path):
+        """The issue's Test 1: two inputs, two numbers."""
+        full = [self._artifact(tmp_path / f"sidecar{i}.json") for i in range(3)]
+        partial = [self._artifact(tmp_path / "sidecar0.json")]
+
+        high, high_axes = self._score(full, expected=3, now=self.NOW)
+        low, low_axes = self._score(partial, expected=3, now=self.NOW)
+
+        assert high != low
+        assert high >= DEFAULT_CONFIDENCE_THRESHOLD > low
+        assert high_axes["evidence_present"] == 3
+        assert low_axes["evidence_present"] == 1
+        assert high_axes["evidence_expected"] == low_axes["evidence_expected"] == 3
+
+    def test_full_fresh_evidence_is_accepted_by_the_gate(self, tmp_path):
+        """A healthy cycle must be able to clear τ — otherwise the gate is dead
+        instrumentation that only ever refines."""
+        evidence = [self._artifact(tmp_path / f"s{i}.json") for i in range(3)]
+        confidence, _ = self._score(evidence, expected=3, now=self.NOW)
+        assert decide(_result(confidence, evidence)).branch == ACCEPT
+
+    def test_missing_sidecar_refines(self, tmp_path):
+        evidence = [self._artifact(tmp_path / f"s{i}.json") for i in range(2)]
+        confidence, axes = self._score(evidence, expected=3, now=self.NOW)
+        assert axes["evidence_completeness"] == 0.667
+        assert decide(_result(confidence, evidence)).branch == REFINE
+
+    def test_stale_input_scores_lower_than_fresh(self, tmp_path):
+        fresh = [self._artifact(tmp_path / "fresh.json", age_hours=1)]
+        stale = [self._artifact(tmp_path / "stale.json", age_hours=96)]
+        fresh_score, fresh_axes = self._score(fresh, now=self.NOW)
+        stale_score, stale_axes = self._score(stale, now=self.NOW)
+        assert fresh_axes["input_freshness"] == 0.979
+        assert stale_axes["input_freshness"] == 0.0
+        assert stale_score < fresh_score
+
+    def test_empty_sidecar_counts_as_present_but_invalid(self, tmp_path):
+        """Existing-but-empty is the case a digest cannot show and a boolean
+        ``exists`` would call healthy: it must split the two axes."""
+        evidence = [self._artifact(tmp_path / "empty.json", text="")]
+        confidence, axes = self._score(evidence, now=self.NOW)
+        assert axes["evidence_completeness"] == 1.0
+        assert axes["schema_validity"] == 0.0
+        assert confidence < DEFAULT_CONFIDENCE_THRESHOLD
+
+    def test_absent_evidence_scores_zero(self, tmp_path):
+        confidence, axes = self._score(
+            [str(tmp_path / "nope.json")], expected=3, now=self.NOW
+        )
+        assert confidence == 0
+        assert axes["evidence_present"] == 0
+        assert axes["input_freshness"] == 0.0
+
+    def test_no_evidence_at_all_is_zero_not_fifty(self):
+        """``StageResult.wrap`` would have turned this into 50; the scorer must
+        not, or a boundary with nothing to read looks identical to one that
+        read everything and merely declined to assess it."""
+        confidence, _ = self._score([], now=self.NOW)
+        assert confidence == 0
+
+
+class TestLedgerStampsTimeAndAxes:
+    """#571 — every appended record carries a parseable ``ts`` and non-empty axes."""
+
+    def test_record_carries_ts_and_the_measured_axes(self, tmp_path):
+        from evolution.lib.stage_gate import load_decisions, record_decision
+
+        now = datetime(2026, 12, 14, 8, 30, tzinfo=timezone.utc)
+        ledger = tmp_path / "stage_gate.jsonl"
+        axes = {"evidence_completeness": 0.667, "input_freshness": 0.979}
+
+        record_decision(
+            ledger, decide(_result(50, ["a.json"])), axes=axes, now=now
+        )
+        rec = load_decisions(ledger)[0]
+
+        assert datetime.fromisoformat(rec["ts"]) == now
+        assert rec["ts"].endswith("+00:00")
+        assert rec["axes"] == axes
+
+    def test_record_without_measured_axes_still_has_both_fields(self, tmp_path):
+        """The shape contract holds for callers that pass no axes at all."""
+        from evolution.lib.stage_gate import load_decisions, record_decision
+
+        ledger = tmp_path / "stage_gate.jsonl"
+        record_decision(ledger, decide(_result(90, ["a.json"])))
+        rec = load_decisions(ledger)[0]
+
+        assert datetime.fromisoformat(rec["ts"]).tzinfo is not None
+        assert rec["axes"]
+        assert rec["axes"]["evidence_completeness"] == 1.0
+
+    def test_records_are_datable_apart(self, tmp_path):
+        """Orderable but undatable was the defect: two rows must now be
+        separable in time."""
+        from evolution.lib.stage_gate import load_decisions, record_decision
+
+        ledger = tmp_path / "stage_gate.jsonl"
+        first = datetime(2026, 12, 13, 19, 18, tzinfo=timezone.utc)
+        second = first + timedelta(days=1)
+        record_decision(ledger, decide(_result(50, ["a.json"])), now=first)
+        record_decision(ledger, decide(_result(50, ["a.json"])), now=second)
+
+        stamps = [datetime.fromisoformat(r["ts"]) for r in load_decisions(ledger)]
+        assert stamps == [first, second]
+        assert stamps[1] - stamps[0] == timedelta(days=1)

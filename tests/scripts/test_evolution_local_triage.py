@@ -545,3 +545,44 @@ def test_duplicate_issue_across_containers_is_selected_once(tmp_path):
     assert [s["issue_number"] for s in selected] == [900]
     # first occurrence wins, so the structural container's title is kept
     assert selected[0]["title"] == "[SECURITY] candidate 0"
+
+
+def test_gate_confidence_is_measured_not_the_fifty_placeholder(tmp_path):
+    """#571 — the boundary's confidence must depend on what it could read.
+
+    Every triage run used to log ``(refine, 50, 70)`` regardless: 50 was the
+    harness constant, not an assessment.  With nothing on disk the honest score
+    is 0 and the branch is ``restart`` — a degraded cycle must not look like a
+    merely un-assessed one.
+    """
+    evo = tmp_path / "evolution"
+    evo.mkdir()
+
+    output = run_local_triage(evo)
+
+    assert output["sidecars_read"] == {}
+    assert output["stage_gate"]["branch"] == "restart"
+    assert output["stage_gate"]["confidence"] == 0
+
+    ledger = evo / "stage_gate.jsonl"
+    records = [json.loads(line) for line in ledger.read_text().splitlines() if line.strip()]
+    assert len(records) == 1
+    record = records[0]
+    # #571's shape contract: every appended record is datable and diagnosable.
+    assert "ts" in record and record["ts"]
+    assert record["axes"]["evidence_present"] == 0
+    assert record["axes"]["evidence_completeness"] == 0.0
+
+
+def test_healthy_cycle_can_now_clear_the_gate(evo_dir):
+    """The counterpart: a cycle whose sidecars are all present, fresh and
+    non-empty must be able to reach ``accept``.
+
+    A gate that can only ever return ``refine`` is not a gate; 124 of 124 rows
+    in the live ledger had the same verdict.
+    """
+    output = run_local_triage(evo_dir)
+
+    assert output["sidecars_read"]
+    assert output["stage_gate"]["branch"] == "accept"
+    assert output["stage_gate"]["confidence"] >= 70
