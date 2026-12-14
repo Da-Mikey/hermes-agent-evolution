@@ -47,6 +47,22 @@ WRITE_TOOLS = {
     "write_code",
 }
 
+#: Tools that *consume* an artifact rather than produce one (#570).  They are
+#: deliberately absent from :data:`WRITE_TOOLS` — a read leaves nothing behind,
+#: so ``artifact_refs`` is empty for them and stays empty.  Without the separate
+#: ``target`` field an ``inputs_digest`` is all the trail keeps, and a sha256
+#: cannot be inverted: 18,110 ``read_file`` calls over 112 days are not
+#: distinguishable from one another, so "which file did this read?" and "did we
+#: read it twice?" are both unanswerable.
+READ_LIKE_TOOLS = {
+    "read_file",
+    "search_files",
+    "web_extract",
+}
+
+#: Namespaces whose tools are read-like regardless of the concrete tool name.
+READ_LIKE_PREFIXES = ("mcp__firecrawl__",)
+
 
 @dataclass
 class AuditEvent:
@@ -59,6 +75,11 @@ class AuditEvent:
     parent_event_id: Optional[str] = None
     tool_name: Optional[str] = None
     inputs_digest: Optional[str] = None
+    #: The object a read-like call acted on (#570) — a file path, a URL, or a
+    #: ``root:pattern`` search expression.  ``None`` for every other event, in
+    #: which case the key is omitted from the record so existing payload shapes
+    #: stay byte-identical.
+    target: Optional[str] = None
     artifact_refs: List[str] = field(default_factory=list)
     validation_refs: List[str] = field(default_factory=list)
     status: str = "success"  # "success", "failure", "denied", "interrupted"
@@ -66,7 +87,13 @@ class AuditEvent:
     ts: int = field(default_factory=lambda: int(time.time()))
 
     def to_record(self) -> dict:
-        return asdict(self)
+        rec = asdict(self)
+        # Omit the key entirely when there is no target, so write/validation
+        # events keep exactly the payload shape they had before #570 and no
+        # consumer has to learn a new always-null field.
+        if rec.get("target") is None:
+            rec.pop("target", None)
+        return rec
 
     @classmethod
     def from_record(cls, data: dict) -> AuditEvent:
@@ -78,6 +105,7 @@ class AuditEvent:
             parent_event_id=data.get("parent_event_id"),
             tool_name=data.get("tool_name"),
             inputs_digest=data.get("inputs_digest"),
+            target=data.get("target"),
             artifact_refs=list(data.get("artifact_refs", [])),
             validation_refs=list(data.get("validation_refs", [])),
             status=str(data.get("status", "success")),
@@ -241,6 +269,68 @@ def extract_artifact_refs(
     return sorted(list(refs))
 
 
+#: Argument keys that name a file.  Mirrors the list in
+#: :func:`extract_artifact_refs` so a reader and a writer of the same tool are
+#: recognised on the same key.
+_PATH_ARG_KEYS = (
+    "path",
+    "file",
+    "file_path",
+    "filepath",
+    "target_file",
+    "targetfile",
+    "filename",
+)
+
+
+def _is_read_like(name: str) -> bool:
+    return name in READ_LIKE_TOOLS or name.startswith(READ_LIKE_PREFIXES)
+
+
+def extract_target(
+    tool_name: str, args: Optional[Dict[str, Any]] = None
+) -> Optional[str]:
+    """Return the object a read-like call acted on (#570), else ``None``.
+
+    This is *not* an artifact reference and must not be folded into
+    ``artifact_refs``: a read produces nothing, and overloading that list would
+    make "what did this session change" start answering with files the session
+    only looked at.  ``target`` answers the different question "what did this
+    call touch", which is the one a digest cannot.
+
+    Shapes, by tool:
+
+    * ``read_file`` / ``web_extract`` / ``mcp__firecrawl__*`` — the path or URL,
+      verbatim (not ``file://``-prefixed, so it reads back as the caller wrote
+      it and can be compared to a second call's argument directly);
+    * ``search_files`` — ``"<root>:<pattern>"``, mirroring grep's own
+      ``path:pattern`` convention, since a search has two identifying halves
+      and the pattern alone collides across roots.
+
+    Returns ``None`` for write tools (they are described by ``artifact_refs``)
+    and for any call carrying no usable argument.
+    """
+    args = args or {}
+    name = (tool_name or "").strip().lower()
+    if not name or not _is_read_like(name):
+        return None
+
+    if name == "search_files":
+        pattern = str(args.get("pattern") or "").strip()
+        root = str(args.get("root") or args.get("path") or ".").strip() or "."
+        return f"{root}:{pattern}" if pattern else root
+
+    url = args.get("url") or args.get("uri")
+    if isinstance(url, str) and url.strip():
+        return url.strip()
+
+    for key in _PATH_ARG_KEYS:
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
 def extract_validation_refs(
     tool_name: str, args: Optional[Dict[str, Any]] = None, result: Any = None
 ) -> List[str]:
@@ -297,8 +387,11 @@ def record_event(
     # Auto-extract refs if not explicitly provided
     extracted_artifacts = list(artifact_refs or [])
     extracted_validations = list(validation_refs or [])
+    target: Optional[str] = None
 
     if tool_name and isinstance(inputs, dict):
+        # #570 — the one field that survives a digest: what the call acted on.
+        target = extract_target(tool_name, inputs)
         if not artifact_refs:
             extracted_artifacts.extend(
                 extract_artifact_refs(
@@ -322,6 +415,7 @@ def record_event(
         parent_event_id=parent_event_id,
         tool_name=tool_name,
         inputs_digest=AuditEvent.hash_inputs(inputs) if inputs is not None else None,
+        target=target,
         artifact_refs=sorted(list(set(extracted_artifacts))),
         validation_refs=sorted(list(set(extracted_validations))),
         status=status,

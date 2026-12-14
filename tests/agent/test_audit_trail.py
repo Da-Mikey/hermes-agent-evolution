@@ -336,3 +336,94 @@ def test_handle_function_call_records_audit_trail(tmp_path, monkeypatch):
     assert "result_test_val" in p["metadata"]["result"]
 
 
+class TestReadTarget:
+    """#570 — a read records *what* it read, not only a digest of its arguments."""
+
+    def _payload(self, log, sid="s-target"):
+        events = audit_trail.query_trail(session_id=sid, path=log)
+        assert len(events) == 1
+        return events[0]["payload"]
+
+    def test_read_file_target_is_the_path(self, tmp_path):
+        log = tmp_path / "audit.jsonl"
+        audit_trail.record_event(
+            event_type="action",
+            session_id="s-target",
+            tool_name="read_file",
+            inputs={"path": "/tmp/x"},
+            path=log,
+        )
+        payload = self._payload(log)
+        assert payload["target"] == "/tmp/x"
+        # A read produces nothing: target must not leak into artifact_refs.
+        assert payload["artifact_refs"] == []
+
+    def test_two_reads_of_different_files_are_distinguishable(self, tmp_path):
+        log = tmp_path / "audit.jsonl"
+        for sid, p in (("a", "/tmp/one.py"), ("b", "/tmp/two.py")):
+            audit_trail.record_event(
+                event_type="action",
+                session_id=sid,
+                tool_name="read_file",
+                inputs={"path": p},
+                path=log,
+            )
+        a = audit_trail.query_trail(session_id="a", path=log)[0]["payload"]
+        b = audit_trail.query_trail(session_id="b", path=log)[0]["payload"]
+        assert (a["target"], b["target"]) == ("/tmp/one.py", "/tmp/two.py")
+
+    def test_search_files_records_root_and_pattern(self, tmp_path):
+        log = tmp_path / "audit.jsonl"
+        audit_trail.record_event(
+            event_type="action",
+            session_id="s-target",
+            tool_name="search_files",
+            inputs={"pattern": "def main", "root": "/home/mike/.hermes"},
+            path=log,
+        )
+        assert self._payload(log)["target"] == "/home/mike/.hermes:def main"
+
+    def test_web_extract_and_mcp_reads_record_their_url(self, tmp_path):
+        log = tmp_path / "audit.jsonl"
+        audit_trail.record_event(
+            event_type="action",
+            session_id="w",
+            tool_name="web_extract",
+            inputs={"url": "https://example.com/a"},
+            path=log,
+        )
+        audit_trail.record_event(
+            event_type="action",
+            session_id="f",
+            tool_name="mcp__firecrawl__firecrawl_scrape",
+            inputs={"url": "https://example.com/b"},
+            path=log,
+        )
+        web = audit_trail.query_trail(session_id="w", path=log)[0]["payload"]
+        crawl = audit_trail.query_trail(session_id="f", path=log)[0]["payload"]
+        assert web["target"] == "https://example.com/a"
+        assert crawl["target"] == "https://example.com/b"
+
+    def test_write_events_keep_their_payload_shape(self, tmp_path):
+        log = tmp_path / "audit.jsonl"
+        audit_trail.record_event(
+            event_type="action",
+            session_id="s-target",
+            tool_name="write_file",
+            inputs={"path": "src/app.py", "content": "x"},
+            path=log,
+        )
+        payload = self._payload(log)
+        assert payload["artifact_refs"] == ["file://src/app.py"]
+        assert "target" not in payload
+
+    def test_target_round_trips_through_from_record(self):
+        event = audit_trail.AuditEvent(
+            event_id="e",
+            event_type="action",
+            session_id="s",
+            tool_name="read_file",
+            target="/tmp/x",
+        )
+        assert audit_trail.AuditEvent.from_record(event.to_record()).target == "/tmp/x"
+
