@@ -26,6 +26,7 @@ from pathlib import Path
 try:
     from evolution.lib.stage_gate import decide as _gate_decide
     from evolution.lib.stage_gate import record_decision as _gate_record
+    from evolution.lib.stage_gate import score_confidence as _gate_score
     from evolution.lib.stage_result import StageResult
 
     _HAS_STAGE_RESULT = True
@@ -367,10 +368,11 @@ def run_local_triage(evolution_dir: Path, repo_root: Optional[Path] = None) -> d
         "selected_for_implementation": selected,
     }
 
-    # #308: make a fallback cycle visible in the artifact. The stage gate cannot
-    # tell a lost cycle from a quiet one (confidence 50 / branch `refine` is
-    # emitted on every triage run), so a selection read from the sidecar's
-    # filed-issue list says so here instead of looking like a normal, empty day.
+    # #308: make a fallback cycle visible in the artifact. The stage gate scores
+    # evidence completeness and freshness but not *provenance* — it cannot tell
+    # a selection read from a sidecar's fallback list from one read out of its
+    # data.proposals — so such a selection says so here instead of looking like
+    # a normal, empty day.
     if any(p.get("selected_reason") == "local-triage-filed-sidecar" for p in selected):
         output["degraded"] = True
         output["degraded_reason"] = (
@@ -413,11 +415,25 @@ def run_local_triage(evolution_dir: Path, repo_root: Optional[Path] = None) -> d
     # Skipped when the evolution package is not importable (see the import
     # guard above) — the triage output is the contract, this is telemetry.
     if _HAS_STAGE_RESULT:
-        evidence = list(output["sidecars_read"].values())
-        stage_result = StageResult.wrap(
+        sidecar_count = len(output["sidecars_read"])
+        evidence = [p for p in output["sidecars_read"].values() if p]
+        # #571 — confidence is measured, not asserted. The constant 50 this
+        # replaces was StageResult.wrap's "has evidence, was never assessed"
+        # placeholder, so every run logged (refine, 50, 70) against a threshold
+        # of 70 and a degraded cycle was indistinguishable from a healthy one.
+        # score_confidence derives the number from the sidecars actually on
+        # disk, their age, and whether they carry anything; the axes ride along
+        # into the ledger so a low score is diagnosable without re-running.
+        #
+        # Built directly rather than through StageResult.wrap: wrap rewrites a
+        # confidence of 0 to 50 whenever evidence is non-empty, which would
+        # silently overwrite a measured "nothing usable here" with the very
+        # placeholder this replaces.
+        confidence, axes = _gate_score(evidence, expected=sidecar_count)
+        stage_result = StageResult(
             result=None,
-            evidence_pointers=[p for p in evidence if p],
-            confidence=50,
+            evidence_pointers=evidence,
+            confidence=confidence,
             stage="local_triage",
             timestamp=datetime.now(timezone.utc).isoformat(),
         )
@@ -428,17 +444,18 @@ def run_local_triage(evolution_dir: Path, repo_root: Optional[Path] = None) -> d
         # Consume the tuple through the Accept/Refine/Restart gate (#1339).
         # Advisory at this boundary: local triage is a read-only pre-pass whose
         # output the analysis stage consumes, so the gate records which branch
-        # the boundary lands in rather than aborting the pass. Confidence 50
-        # (evidence present, no LLM verification) sits below the conservative
-        # default of 70, so a triage run with sidecars lands in `refine` and one
-        # with none lands in `restart` — both surfaced for the next stage to act
-        # on instead of being silently treated as a confident result.
+        # the boundary lands in rather than aborting the pass. A run whose
+        # sidecars are all present, fresh and non-empty clears 70 and is
+        # accepted; a run missing any of them lands in `refine`, one reading
+        # day-old-and-older input in `refine`, and one with nothing on disk in
+        # `restart` — surfaced for the next stage to act on instead of being
+        # silently treated as a confident result.
         decision = _gate_decide(stage_result)
         output["stage_gate"] = decision.to_dict()
         # Persist for the per-boundary rate metrics (#1340). Fire-and-forget:
         # record_decision swallows IO errors so a metrics write can never take
         # the triage pass down.
-        _gate_record(evolution_dir / "stage_gate.jsonl", decision)
+        _gate_record(evolution_dir / "stage_gate.jsonl", decision, axes=axes)
     return output
 
 
