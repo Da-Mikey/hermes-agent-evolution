@@ -28,6 +28,26 @@ BACKEND_DISABLED = "off"
 # Cloud daemon names become the BU_NAME env var
 _SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
+# --- Pinned CLI contract (issue #403) -----------------------------------------
+# The CLI used to be installed unpinned, so a vendor patch release could change
+# behaviour under a running install with nothing in the repo noticing. Bumping the
+# pin is a deliberate commit. On a bump, re-test:
+#   1. one real ``browser_exec`` run — the stdin helpers must still be pre-imported;
+#   2. ``browser-use --version`` still prints ``<name> <version> (...)``;
+#   3. the stdin path still executes Python without constructing an LLM agent
+#      (browser_use/cli.py: ``_run_browser_harness(code)``) — that is what makes
+#      the "no model is invoked or billed here" claim in the envelope true.
+BROWSER_USE_CLI_VERSION = "1.0.6"
+# No model is set, sent or claimed on this path. ``browser-use`` executes the Python
+# piped on stdin through its browser harness and builds no LLM agent, so
+# browser_exec incurs no model cost. Verified against the 1.0.6 wheel: no
+# BROWSER_USE_LLM_MODEL reader exists in the package, and DEFAULT_MODEL = 'bu-4.0'
+# (browser_use/llm/__init__.py:31) is only used by an Agent a caller builds itself.
+# An env var here would be inert and a recorded model would be fiction.
+_PINNED_INSTALL_SPEC = f"browser-use=={BROWSER_USE_CLI_VERSION}"
+# Recorded with every result so a reader can tell "no model" from "unknown model".
+MODEL_NOT_INVOKED = "none — browser_exec pipes Python to the CLI harness; no LLM agent is built"
+
 # Set on the env dict by the CDP resolvers when the resolved browser is EXCLUSIVE to this named session
 # (per-name provider / named BU cloud / Lightpanda). Popped before the subprocess launches — never exported.
 _PRIVATE_BROWSER_SENTINEL = "_HERMES_BU_PRIVATE_BROWSER"
@@ -271,8 +291,37 @@ def _find_cli() -> Optional[List[str]]:
     return None
 
 
+_CLI_VERSION_CACHE: Dict[Tuple[str, ...], Optional[str]] = {}
+
+
+def _cli_version(cmd: List[str]) -> Optional[str]:
+    """The installed CLI's version, e.g. ``"1.0.6"`` — read once per process, or None.
+
+    Never raises: a CLI that will not answer ``--version`` must not break a session.
+    The pin only means something if the version that actually ran is recorded next to
+    the output, so this is called from the result envelope, not at install time.
+    """
+    key = tuple(cmd)
+    if key in _CLI_VERSION_CACHE:
+        return _CLI_VERSION_CACHE[key]
+    version = None
+    try:
+        proc = subprocess.run([*cmd, "--version"], capture_output=True, text=True,  # windows-footgun: ok
+                              encoding="utf-8", errors="replace", timeout=15,
+                              stdin=subprocess.DEVNULL, env=_base_subprocess_env())
+        match = re.search(r"\b(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.]+)?)\b",
+                          (proc.stdout or "") + "\n" + (proc.stderr or ""))
+        if proc.returncode == 0 and match:
+            version = match.group(1)
+    except Exception as e:  # pragma: no cover — a version probe must never break a run
+        logger.debug("browser-use --version unavailable: %s", e)
+    _CLI_VERSION_CACHE[key] = version
+    return version
+
+
 def install_cli(timeout_s: int = 600) -> Tuple[bool, str]:
-    """Install the browser-use CLI via ``uv tool install`` (managed uv via ``ensure_uv`` → uv on PATH), linking
+    """Install the browser-use CLI via ``uv tool install`` at the pinned version (managed uv via
+    ``ensure_uv`` → uv on PATH), linking
     the binary into ``$HERMES_HOME/bin`` (``UV_TOOL_BIN_DIR``) so ``_find_cli()`` resolves it for every profile.
     Returns ``(ok, message)``; never raises. MANAGED-FIRST: only the managed copy short-circuits — a browser-use
     on PATH is a user-level side install and must not block provisioning the canonical copy (version drift)."""
@@ -287,7 +336,7 @@ def install_cli(timeout_s: int = 600) -> Tuple[bool, str]:
     uv_bin = _quiet(_managed_uv, None, "Managed uv bootstrap unavailable") or shutil.which("uv")
     if not uv_bin:
         return False, ("uv is not available and could not be bootstrapped. Install uv "
-                       "(https://docs.astral.sh/uv/) and run `uv tool install browser-use`.")
+                       f"(https://docs.astral.sh/uv/) and run `uv tool install {_PINNED_INSTALL_SPEC}`.")
     env = {**os.environ, "UV_NO_CONFIG": "1"}
     try:
         Path(bin_dir).mkdir(parents=True, exist_ok=True)
@@ -296,20 +345,22 @@ def install_cli(timeout_s: int = 600) -> Tuple[bool, str]:
         logger.debug("Could not prepare %s: %s", bin_dir, e)
 
     try:
-        result = subprocess.run([uv_bin, "tool", "install", "browser-use"], capture_output=True, text=True, encoding="utf-8",
-                                errors="replace", env=env, timeout=timeout_s, stdin=subprocess.DEVNULL)
+        result = subprocess.run([uv_bin, "tool", "install", _PINNED_INSTALL_SPEC], capture_output=True, text=True,  # windows-footgun: ok
+                                encoding="utf-8", errors="replace", env=env, timeout=timeout_s,
+                                stdin=subprocess.DEVNULL)
+
     except subprocess.TimeoutExpired:
-        return False, f"`uv tool install browser-use` timed out after {timeout_s}s"
+        return False, f"`uv tool install {_PINNED_INSTALL_SPEC}` timed out after {timeout_s}s"
     except Exception as e:
-        return False, f"Failed to run `uv tool install browser-use`: {e}"
+        return False, f"Failed to run `uv tool install {_PINNED_INSTALL_SPEC}`: {e}"
 
     if result.returncode != 0:
         tail = "\n".join((result.stderr or result.stdout or "").strip().splitlines()[-3:])
-        return False, f"`uv tool install browser-use` failed:\n{tail}"
+        return False, f"`uv tool install {_PINNED_INSTALL_SPEC}` failed:\n{tail}"
     found = _find_cli()
     if not found or len(found) != 1:
         return False, ("install reported success but the browser-use binary is still not resolvable — "
-                       "run `uv tool install browser-use` manually")
+                       f"run `uv tool install {_PINNED_INSTALL_SPEC}` manually")
     return True, f"browser-use CLI installed ({found[0]})"
 
 
@@ -624,7 +675,7 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
     cmd = _find_cli()
     if not cmd:
         return tool_error("browser-use CLI not found on PATH, and uvx is unavailable for a zero-install run. "
-                          "Install it with `uv tool install browser-use` (or `pipx install browser-use`), "
+                          f"Install it with `uv tool install {_PINNED_INSTALL_SPEC}` (or `pipx install {_PINNED_INSTALL_SPEC}`), "
                           "then run `browser-use --doctor` to verify the setup.")
 
     env = _base_subprocess_env()
@@ -682,11 +733,26 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
 
     # browser_vault_fill registers injected values with this forced model-egress
     # boundary. Preserve raw stdout only for screenshot-path detection below.
+    # Record what actually ran (#403): a version, model and cost that are absent from the
+    # envelope cannot drift visibly. A mismatch is a fact to report, never a reason to fail.
+    # The model is named as "none" rather than guessed: this path builds no LLM agent.
+    cli_version = _cli_version(cmd)
     result = {
         "success": proc.returncode == 0,
         "exit_code": proc.returncode,
+        "elapsed_s": round(time.time() - started, 2),
         "output": redact_sensitive_text(proc.stdout, force=True),
+        "cli_version": cli_version,
+        "model_used": None,
+        "model_note": MODEL_NOT_INVOKED,
     }
+    if cli_version and cli_version != BROWSER_USE_CLI_VERSION:
+        result["pinned_cli_version"] = BROWSER_USE_CLI_VERSION
+        result["output"] = (
+            f"[warn] browser-use CLI {cli_version} differs from the pinned "
+            f"{BROWSER_USE_CLI_VERSION}; reinstall with `uv tool install {_PINNED_INSTALL_SPEC}`\n"
+            + result["output"]
+        )
     if workspace:
         result["workspace"] = workspace
     if session:
@@ -790,7 +856,7 @@ BROWSER_EXEC_SCHEMA = {
     "name": "browser_exec",
     # Static fallback description, used only when the CLI (and uvx) is unavailable
     "description": (_HEADER_BASE + _HELPERS_DIGEST
-                    + "\n\n(The browser-use CLI is not installed yet. Install it with `uv tool install browser-use`.)"),
+                    + f"\n\n(The browser-use CLI is not installed yet. Install it with `uv tool install {_PINNED_INSTALL_SPEC}`.)"),
     "parameters": {
         "type": "object",
         "properties": {
