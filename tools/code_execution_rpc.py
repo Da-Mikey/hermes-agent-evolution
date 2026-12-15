@@ -171,7 +171,11 @@ def _rpc_poll_loop(env, rpc_dir: str, task_id: str, tool_call_log: list, tool_ca
                 # Write the response atomically (tmp + rename) via echo piping —
                 # Modal doesn't reliably deliver stdin_data to chained commands.
                 quoted_res_file = shlex.quote(f"{rpc_dir}/res_{request.get('seq', 0):06d}")
-                encoded_result = base64.b64encode(tool_result.encode("utf-8")).decode("ascii")
+                # Lone surrogates (surrogate-escaped text) become JSON \uXXXX escapes; a strict
+                # encode would raise and leave the request in place, replaying the tool call
+                # every poll cycle. (Backport of upstream efc26e7a5e5, adapted to our echo pipe.)
+                escaped_result = tool_result.encode("utf-8", "backslashreplace").decode("utf-8")
+                encoded_result = base64.b64encode(escaped_result.encode("utf-8")).decode("ascii")
                 env.execute(
                     f"echo '{encoded_result}' | base64 -d > {quoted_res_file}.tmp"
                     f" && mv {quoted_res_file}.tmp {quoted_res_file}",
