@@ -236,7 +236,12 @@ def _value_for(default: Any, rng: random.Random, *, long: bool, env: dict[str, s
     if roll < 0.08:
         return None
     if roll < 0.18:
-        return copy.deepcopy(default) if not isinstance(default, (dict, list)) else None
+        # An unknown key (e.g. the generator's ``c18_custom_root``) has no default:
+        # ``_get`` handed us the ``_MISSING`` sentinel, and deepcopying that puts a
+        # bare ``object()`` into the config, which save_config cannot serialise.
+        if default is _MISSING or isinstance(default, (dict, list)):
+            return None
+        return copy.deepcopy(default)
     if isinstance(default, bool):
         return rng.random() < 0.5
     if isinstance(default, int):
