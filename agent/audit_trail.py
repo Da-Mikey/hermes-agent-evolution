@@ -282,9 +282,29 @@ _PATH_ARG_KEYS = (
     "filename",
 )
 
+# ``urls`` (plural) is the shape ``web_extract``'s schema declares (#583).
+_URL_ARG_KEYS = ("url", "uri", "urls")
+
 
 def _is_read_like(name: str) -> bool:
     return name in READ_LIKE_TOOLS or name.startswith(READ_LIKE_PREFIXES)
+
+
+def _target_value(val: Any) -> Optional[str]:
+    """One target argument as a record string, or ``None`` if unusable.
+
+    Accepts the two shapes the read-like tools actually emit (#583): a plain
+    string, and a list/tuple of strings — ``web_extract.urls`` (up to 5) and a
+    batched ``read_file.path`` (up to 10).  A list is joined with ``", "`` in
+    the caller's order, so the record reads back the arguments as given and a
+    repeat call with the same arguments compares equal character for character.
+    """
+    if isinstance(val, str):
+        return val.strip() or None
+    if isinstance(val, (list, tuple)):
+        parts = [item.strip() for item in val if isinstance(item, str) and item.strip()]
+        return ", ".join(parts) if parts else None
+    return None
 
 
 def extract_target(
@@ -303,6 +323,10 @@ def extract_target(
     * ``read_file`` / ``web_extract`` / ``mcp__firecrawl__*`` — the path or URL,
       verbatim (not ``file://``-prefixed, so it reads back as the caller wrote
       it and can be compared to a second call's argument directly);
+    * ``web_extract`` — its schema takes ``urls`` (an array), not ``url``; a
+      batch is joined with ``", "`` in the order given (#583);
+    * a batched ``read_file`` — ``path`` may be an array of up to 10 paths
+      (#583), joined the same way;
     * ``search_files`` — ``"<root>:<pattern>"``, mirroring grep's own
       ``path:pattern`` convention, since a search has two identifying halves
       and the pattern alone collides across roots.
@@ -320,14 +344,15 @@ def extract_target(
         root = str(args.get("root") or args.get("path") or ".").strip() or "."
         return f"{root}:{pattern}" if pattern else root
 
-    url = args.get("url") or args.get("uri")
-    if isinstance(url, str) and url.strip():
-        return url.strip()
+    for key in _URL_ARG_KEYS:
+        target = _target_value(args.get(key))
+        if target:
+            return target
 
     for key in _PATH_ARG_KEYS:
-        val = args.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
+        target = _target_value(args.get(key))
+        if target:
+            return target
     return None
 
 

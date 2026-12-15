@@ -404,6 +404,53 @@ class TestReadTarget:
         assert web["target"] == "https://example.com/a"
         assert crawl["target"] == "https://example.com/b"
 
+    def test_web_extract_urls_list_records_its_target(self, tmp_path):
+        """#583 — the live schema takes ``urls`` (an array), not a scalar ``url``."""
+        from tools.web_tools import WEB_EXTRACT_SCHEMA
+
+        props = WEB_EXTRACT_SCHEMA["parameters"]["properties"]
+        assert "urls" in props and props["urls"]["type"] == "array"
+        urls = ["https://example.com/a", "https://example.com/b"]
+        log = tmp_path / "audit.jsonl"
+        audit_trail.record_event(
+            event_type="action",
+            session_id="w2",
+            tool_name="web_extract",
+            inputs={"urls": urls},
+            path=log,
+        )
+        assert (
+            self._payload(log, sid="w2")["target"]
+            == "https://example.com/a, https://example.com/b"
+        )
+
+    def test_batched_read_file_path_list_records_its_target(self, tmp_path):
+        """#583 — ``read_file.path`` is declared ``[\"string\", \"array\"]``."""
+        from tools.file_tools import READ_FILE_SCHEMA
+
+        path_schema = READ_FILE_SCHEMA["parameters"]["properties"]["path"]
+        assert "array" in path_schema["type"]
+        paths = ["/tmp/a.py", "/tmp/b.py"]
+        log = tmp_path / "audit.jsonl"
+        audit_trail.record_event(
+            event_type="action",
+            session_id="s-batch",
+            tool_name="read_file",
+            inputs={"path": paths},
+            path=log,
+        )
+        assert self._payload(log, sid="s-batch")["target"] == "/tmp/a.py, /tmp/b.py"
+
+    def test_empty_or_unusable_target_shapes_record_nothing(self):
+        """A list with no usable strings is the same as no argument at all."""
+        assert audit_trail.extract_target("read_file", {"path": []}) is None
+        assert audit_trail.extract_target("read_file", {"path": [None, 3]}) is None
+        assert audit_trail.extract_target("web_extract", {"urls": ["  ", ""]}) is None
+        assert (
+            audit_trail.extract_target("web_extract", {"urls": ["https://a"]})
+            == "https://a"
+        )
+
     def test_write_events_keep_their_payload_shape(self, tmp_path):
         log = tmp_path / "audit.jsonl"
         audit_trail.record_event(
