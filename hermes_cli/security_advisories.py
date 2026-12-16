@@ -20,9 +20,11 @@ logger = logging.getLogger(__name__)
 
 # Advisory catalog. To add one: append an ``Advisory`` to ``ADVISORIES`` with ``compromised`` as
 # ``(pkg_name, frozenset_of_versions)`` pairs (versions exactly as ``importlib.metadata.version()``
-# returns them; an empty frozenset flags ANY installed version — rare, namespace compromise only)
-# and 2-4 copy/pasteable ``remediation`` lines. Never remove old advisories: users on an older
-# release with the compromised package must still get warned.
+# returns them; an empty frozenset flags ANY installed version — rare, namespace compromise only),
+# or ``affected`` as ``(pkg_name, PEP_440_specifier)`` pairs for a published advisory RANGE
+# (e.g. ``("mcp", ">=2.0.0a1,<2.2.0")``), and 2-4 copy/pasteable ``remediation`` lines. An
+# advisory may use either field or both. Never remove old advisories: users on an older release
+# with the compromised package must still get warned.
 
 
 @dataclass(frozen=True)
@@ -41,6 +43,12 @@ class Advisory:
     remediation: tuple[str, ...]
     published: str = ""
     severity: str = "high"  # low / medium / high / critical
+    # Published RANGE advisories: ``(pkg_name, PEP_440_specifier)`` pairs, e.g.
+    # ``("mcp", ">=2.0.0a1,<2.2.0")``. The exact-version ``compromised`` set cannot
+    # describe "affected below the patched floor" — it would have to enumerate every
+    # in-range release and would still miss the next one — so a range lives here and
+    # is matched with ``packaging.specifiers.SpecifierSet``.
+    affected: tuple[tuple[str, str], ...] = ()
 
 
 ADVISORIES: tuple[Advisory, ...] = (
@@ -75,6 +83,33 @@ ADVISORIES: tuple[Advisory, ...] = (
         published="2026-05-12",
         severity="critical",
     ),
+    Advisory(
+        id="mcp-issuer-cve-2026-115563",
+        title="MCP Python SDK (mcp): authorization-server issuer unvalidated — CVE-2026-115563",
+        summary=(
+            "GHSA-qx49-fqc8-xw99 / CVE-2026-115563: the official Python MCP SDK did not "
+            "validate the authorization server metadata `issuer` on every discovery path, "
+            "and stored or pre-provisioned client credentials were not bound to the "
+            "authorization server they belong to. A compromised MCP server could therefore "
+            "direct them to a token endpoint of its choosing. Affected ranges are "
+            ">=2.0.0a1,<2.2.0 and >=1.9.1,<1.30.0; patched in 2.2.0 and 1.30.0."
+        ),
+        url="https://github.com/advisories/GHSA-qx49-fqc8-xw99",
+        compromised=(),
+        affected=(
+            ("mcp", ">=2.0.0a1,<2.2.0"),
+            ("mcp", ">=1.9.1,<1.30.0"),
+        ),
+        remediation=(
+            "Run: pip install -U 'mcp>=2.2.0'  (or: uv pip install -U 'mcp>=2.2.0')",
+            "If a remote MCP server uses OAuth: confirm the authorization-server issuer it "
+            "points at, and re-authorise (revoking stored tokens under {hermes_home}/mcp-tokens/) "
+            "if the issuer is not the server you meant to trust.",
+            "After cleanup: hermes doctor --ack mcp-issuer-cve-2026-115563  to dismiss "
+            "this warning.",
+        ),
+        severity="high",
+    ),
 )
 
 
@@ -101,14 +136,53 @@ def _installed_version(pkg_name: str) -> Optional[str]:
         return None
 
 
+def _version_in_range(installed: str, specifier: str) -> bool:
+    """True when ``installed`` satisfies the PEP 440 ``specifier`` (e.g. ``">=2.0.0a1,<2.2.0"``).
+
+    An unparseable installed version or a malformed specifier is a MISS, never a hit and
+    never a crash: this runs on the CLI startup path, where a raising checker takes the
+    advisory banner down with it.
+    """
+    try:
+        from packaging.specifiers import SpecifierSet
+        from packaging.version import Version
+
+        return Version(installed) in SpecifierSet(specifier)
+    except Exception:
+        logger.debug(
+            "Garbled range check: installed=%r specifier=%r", installed, specifier, exc_info=True
+        )
+        return False
+
+
 def detect_compromised(advisories: Iterable[Advisory] = ADVISORIES) -> list[AdvisoryHit]:
-    """All hits: package installed AND version in the compromised set (or the set is empty)."""
-    return [
-        AdvisoryHit(advisory, pkg_name, installed)
-        for advisory in advisories
-        for pkg_name, bad_versions in advisory.compromised
-        if (installed := _installed_version(pkg_name)) is not None and (not bad_versions or installed in bad_versions)
-    ]
+    """All hits: package installed AND (version in the compromised exact set, the set is
+    empty, or the version satisfies one of the advisory's ``affected`` PEP 440 ranges).
+
+    One advisory can be matched by several predicates (two ranges, or a range and an exact
+    version); the hit list carries one entry per (advisory, package, version).
+    """
+    hits: list[AdvisoryHit] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def record(advisory: Advisory, pkg_name: str, installed: str) -> None:
+        key = (advisory.id, pkg_name, installed)
+        if key not in seen:
+            seen.add(key)
+            hits.append(AdvisoryHit(advisory, pkg_name, installed))
+
+    for advisory in advisories:
+        for pkg_name, bad_versions in advisory.compromised:
+            if (installed := _installed_version(pkg_name)) is not None and (
+                not bad_versions or installed in bad_versions
+            ):
+                record(advisory, pkg_name, installed)
+        for pkg_name, specifier in advisory.affected:
+            if (installed := _installed_version(pkg_name)) is not None and _version_in_range(
+                installed, specifier
+            ):
+                record(advisory, pkg_name, installed)
+    return hits
 
 
 # ─── Acknowledgement persistence ──────────────────────────────────────────────
