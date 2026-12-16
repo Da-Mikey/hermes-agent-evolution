@@ -100,6 +100,70 @@ class TestDetectCompromised:
         assert hits[0].installed_version == "0.0.1"
 
 
+class TestAffectedRange:
+    """A published advisory states a RANGE ("affected <2.2.0, patched 2.2.0").
+
+    The exact-version ``compromised`` set cannot express that, so the defect was that an
+    installed version inside the range could never produce a hit.
+    """
+
+    @staticmethod
+    def _range_advisory(specifier: str = ">=2.0.0a1,<2.2.0") -> adv.Advisory:
+        return adv.Advisory(
+            id="range-test",
+            title="Range advisory",
+            summary="x",
+            url="https://example.invalid/advisory",
+            compromised=(),
+            affected=(("mcp", specifier),),
+            remediation=("upgrade it",),
+        )
+
+    def test_installed_version_inside_range_is_a_hit(self, patched_version):
+        patched_version["mcp"] = "2.1.0"
+        hits = adv.detect_compromised(advisories=[self._range_advisory()])
+        assert len(hits) == 1
+        assert hits[0].advisory.id == "range-test"
+        assert hits[0].package == "mcp"
+        assert hits[0].installed_version == "2.1.0"
+
+    def test_patched_floor_is_not_a_hit(self, patched_version):
+        # The whole point: 2.2.0 is the patched release, so the advisory must go quiet
+        # there rather than firing on everything (the empty-frozenset encoding would).
+        patched_version["mcp"] = "2.2.0"
+        assert adv.detect_compromised(advisories=[self._range_advisory()]) == []
+
+    def test_prerelease_lower_edge_is_a_hit(self, patched_version):
+        patched_version["mcp"] = "2.0.0a1"
+        hits = adv.detect_compromised(advisories=[self._range_advisory()])
+        assert len(hits) == 1
+
+    def test_version_below_lower_edge_is_not_a_hit(self, patched_version):
+        patched_version["mcp"] = "1.9.9"
+        assert adv.detect_compromised(advisories=[self._range_advisory()]) == []
+
+    def test_unparseable_installed_version_is_a_miss_not_a_crash(self, patched_version):
+        patched_version["mcp"] = "not-a-version"
+        assert adv.detect_compromised(advisories=[self._range_advisory()]) == []
+
+    def test_malformed_specifier_is_a_miss_not_a_crash(self, patched_version):
+        patched_version["mcp"] = "2.1.0"
+        assert adv.detect_compromised(advisories=[self._range_advisory(">> nonsense")]) == []
+
+    def test_exact_and_range_matching_same_package_report_one_hit(self, patched_version):
+        advisory = adv.Advisory(
+            id="both-fields",
+            title="Both predicates",
+            summary="x",
+            url="https://example.invalid/advisory",
+            compromised=(("mcp", frozenset({"2.1.0"})),),
+            affected=(("mcp", ">=2.0.0a1,<2.2.0"),),
+            remediation=("upgrade it",),
+        )
+        patched_version["mcp"] = "2.1.0"
+        assert len(adv.detect_compromised(advisories=[advisory])) == 1
+
+
 # ---------------------------------------------------------------------------
 # Acknowledgement persistence
 # ---------------------------------------------------------------------------
@@ -239,9 +303,15 @@ class TestRealCatalog:
             assert advisory.remediation, f"{advisory.id}: empty remediation"
             assert advisory.url.startswith("http"), \
                 f"{advisory.id}: bad url {advisory.url!r}"
-            assert advisory.compromised, \
-                f"{advisory.id}: empty compromised tuple"
+            assert advisory.compromised or advisory.affected, \
+                f"{advisory.id}: empty compromised tuple and no affected range"
             for pkg, versions in advisory.compromised:
                 assert pkg, f"{advisory.id}: empty package name"
                 assert isinstance(versions, frozenset), \
                     f"{advisory.id}: versions must be frozenset"
+            from packaging.specifiers import SpecifierSet
+
+            for pkg, specifier in advisory.affected:
+                assert pkg, f"{advisory.id}: empty package name"
+                # A malformed specifier matches nothing and says nothing — catch it here.
+                SpecifierSet(specifier)
