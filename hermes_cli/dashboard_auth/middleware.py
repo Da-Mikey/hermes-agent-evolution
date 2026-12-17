@@ -43,6 +43,23 @@ _GATE_PUBLIC_PREFIXES: tuple[str, ...] = (
     "/assets/", "/favicon.ico", "/ds-assets/", "/fonts/", "/fonts-terminal/",
     "/.well-known/agent.json",)
 
+#: GET routes that run git with revisions taken from the query string: a cookie request to them
+#: that the browser says another page made is refused like a write (GHSA-jhq9-2fj9-wjvq).
+_OTHER_PAGE_REFUSED_READS = frozenset({
+    "/api/git/review/list", "/api/git/review/diff", "/api/git/review/rev-parse"})
+#: ``Sec-Fetch-Site`` verdicts naming a request another page made. ``same-site`` is a sibling
+#: (another port or subdomain) that ``SameSite=Lax`` still sends the session cookies from.
+_OTHER_PAGE_FETCH_SITES = frozenset({"same-site", "cross-site"})
+_OTHER_PAGE_READ_DETAIL = "Cookie-authenticated git review reads must come from this dashboard's own page."
+
+
+def _browser_says_other_page(request: Request) -> bool:
+    """The browser's own ``Sec-Fetch-Site`` verdict names another page. Pages cannot set the
+    header and the browser computes it against the URL it addressed, so it holds behind any proxy;
+    a request without Fetch Metadata (a plain-HTTP origin, a non-browser client) is not judged."""
+    return any(value.strip().lower() in _OTHER_PAGE_FETCH_SITES
+               for value in request.headers.getlist("sec-fetch-site"))
+
 
 def _path_is_public(path: str) -> bool:
     """:data:`PUBLIC_API_PATHS` (shared with the legacy middleware) matched exactly so
@@ -180,6 +197,12 @@ async def gated_auth_middleware(
         return auto if auto is not None else _unauth_response(request, reason="no_cookie")
     # An absent AT with a present RT is the COMMON expiry case (the AT cookie's Max-Age tracks
     # the token TTL, so the browser evicts it first) — skip straight to refresh.
+    # A cookie request the browser says another page made is refused on the git review reads
+    # that run git with revisions from the query string (GHSA-jhq9-2fj9-wjvq); own-page
+    # fetches, typed URLs and clients without Fetch Metadata are served as before.
+    if (request.method in ("GET", "HEAD") and request.url.path in _OTHER_PAGE_REFUSED_READS
+            and _browser_says_other_page(request)):
+        return JSONResponse(status_code=403, content={"detail": _OTHER_PAGE_READ_DETAIL})
     session = None
     if at:
         try:

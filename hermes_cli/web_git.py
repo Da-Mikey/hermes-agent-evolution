@@ -134,6 +134,13 @@ def _untracked_insertions(cwd: str, rel: str) -> int:
         return 0
 
 
+def _revision_arg(ref: str) -> str:
+    """A caller-supplied revision; one starting with ``-`` would be read as a git option."""
+    if ref.startswith("-"):
+        raise RuntimeError(f"Invalid revision: {ref}")
+    return ref
+
+
 def _branch_base(cwd: str) -> str | None:
     """Merge-base with the remote default branch for "all branch changes"."""
     head = _origin_head_abbrev(cwd)
@@ -252,10 +259,10 @@ def review_list(cwd: str, scope: str, base_ref: str | None) -> dict:
         base = _branch_base(cwd) if scope == "branch" else base_ref
         if not base:
             return {"files": [], "base": None}
-        rng = f"{base}...HEAD" if scope == "branch" else base
+        rng = f"{base}...HEAD" if scope == "branch" else _revision_arg(base)
         files = [
             {"path": path, "added": a, "removed": r, "status": "M", "staged": False}
-            for path, (a, r) in _numstat(cwd, [rng]).items()
+            for path, (a, r) in _numstat(cwd, ["--end-of-options", rng, "--"]).items()
         ]
         if scope == "lastTurn":
             seen = {f["path"] for f in files}
@@ -292,7 +299,7 @@ def review_diff(cwd: str, file_path: str, scope: str, base_ref: str | None, stag
         base = _branch_base(cwd)
         return _git_out(cwd, ["diff", f"{base}...HEAD", "--", file_path]) if base else ""
     if scope == "lastTurn":
-        return _git_out(cwd, ["diff", base_ref, "--", file_path]) if base_ref else ""
+        return _git_out(cwd, ["diff", "--end-of-options", _revision_arg(base_ref), "--", file_path]) if base_ref else ""
     if staged:
         return _git_out(cwd, ["diff", "--cached", "--", file_path])
     worktree = _git_out(cwd, ["diff", "--", file_path])
@@ -337,7 +344,7 @@ def repo_root(cwd: str) -> str | None:
 
 
 def review_rev_parse(cwd: str, ref: str | None) -> str | None:
-    return _git_line(cwd, ["rev-parse", ref or "HEAD"]) or None
+    return _git_line(cwd, ["rev-parse", "--verify", "--end-of-options", _revision_arg(ref or "HEAD")]) or None
 
 
 def _has_staged(raw: str) -> bool:
@@ -615,9 +622,11 @@ def _worktree_for_existing(root: str, raw_name: str) -> dict:
 
 
 def worktree_add(cwd: str, options: dict) -> dict:
+    options = options or {}
+    if not options.get("existingBranch") and options.get("base"):
+        _revision_arg(str(options["base"]))  # before _ensure_repo may init a plain folder
     _ensure_repo(cwd)
     root = _main_root(cwd)
-    options = options or {}
     if options.get("existingBranch"):
         return _worktree_for_existing(root, options["existingBranch"])
 
@@ -635,7 +644,7 @@ def worktree_add(cwd: str, options: dict) -> dict:
             # Branching off a remote-tracking ref auto-wires upstream tracking; the user wants
             # a standalone local branch (Electron-op parity).
             args.append("--no-track")
-        args.append(base)
+        args += ["--end-of-options", base]
     code, _, err = _git(root, args)
     if code != 0:
         if "already exists" not in (err or "").lower():
