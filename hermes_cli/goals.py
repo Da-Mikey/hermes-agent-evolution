@@ -981,17 +981,52 @@ def last_user_message_content(history: Any) -> Any:
     return ""
 
 
+# How many persisted user rows to walk back through. One is the ask; the rest covers the
+# synthetic rows that land on top of it (loop-guard nudges, compaction summaries).
+_USER_MESSAGE_LOOKBACK = 10
+
+
+def _is_synthetic_user_message(msg: Any) -> bool:
+    """True when a persisted ``role == "user"`` row is NOT something the user said.
+
+    Two kinds land in the store as user rows: compaction summaries (``_compressed_summary``)
+    and loop-guard nudges, which the caller injects as a user message mid-turn and which start
+    with ``loop_guard.NUDGE_PREFIX``.
+    """
+    if not isinstance(msg, dict) or msg.get("_compressed_summary"):
+        return True
+    content = msg.get("content")
+    if isinstance(content, list):
+        content = " ".join(str(b.get("text", "")) for b in content if isinstance(b, dict))
+    try:
+        from agent.loop_guard import NUDGE_PREFIX
+    except Exception:  # pragma: no cover - the literal below is the same string
+        NUDGE_PREFIX = "[loop-guard]"
+    return str(content or "").lstrip().startswith(NUDGE_PREFIX)
+
+
 def last_user_message_from_db(session_id: Optional[str]) -> Any:
-    """Newest user message of ``session_id`` from the SessionDB (gateway/TUI surfaces have no live
-    history object at slash-command time); ``""`` on any error."""
+    """Newest message the user actually sent in ``session_id`` (gateway/TUI surfaces have no live
+    history object at slash-command time); ``""`` on any error.
+
+    Reads the store's user rows directly (``SessionDB.get_last_user_messages``) rather than a
+    fixed tail window: every tool round persists assistant/tool rows after the ask, so a
+    20-row tail loses the user's message (~10 rounds) — measured: 24% of recently active
+    sessions have >20 rows after the last user message. Synthetic user rows (loop-guard
+    nudges, compaction summaries) are skipped: they are not the user's request.
+    """
     if not session_id:
         return ""
     try:
         db = _get_session_db()
         if db is None:
             return ""
-        rows = db.get_messages(str(session_id), limit=20, latest=True)
-        return last_user_message_content(rows)
+        rows = db.get_last_user_messages(str(session_id), limit=_USER_MESSAGE_LOOKBACK)
+        for msg in rows:
+            if _is_synthetic_user_message(msg):
+                continue
+            return msg.get("content")
+        return ""
     except Exception:
         return ""
 

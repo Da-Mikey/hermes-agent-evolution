@@ -46,6 +46,11 @@ import json
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
+# Every nudge this module returns starts with this prefix: it is how a reader can tell a
+# synthetic user-role nudge (the caller injects it as ``{"role": "user", ...}``) from something
+# the human actually said. Used by the "newest user message" lookups (``hermes_cli.goals``).
+NUDGE_PREFIX = "[loop-guard]"
+
 # Failure shapes cited in the cluster issues. Matched case-insensitively against
 # tool result content. Kept specific to avoid flagging benign output.
 _FAILURE_MARKERS = (

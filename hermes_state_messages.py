@@ -1093,6 +1093,25 @@ class SessionMessagesMixin:
                 rows.reverse()
         return [self._row_to_message_dict(row, warn_context="get_messages", summary_flag=True) for row in rows]
 
+    def get_last_user_messages(self, session_id: str, limit: int = 10) -> List[Dict[str, Any]]:
+        """The newest *limit* live ``role == 'user'`` rows of ``session_id``, newest first.
+
+        Asks the store for the user rows directly instead of paging a fixed tail window: a
+        turn's own tool rounds push the ask out of any fixed tail (measured: 24% of recently
+        active sessions carry >20 rows after the last user message, max 165). Compaction
+        summary rows are included as-is (``_compressed_summary`` stays set on the dict) so the
+        caller can skip them without a second query.
+        """
+        rows = self._read_all(
+            "SELECT * FROM messages WHERE session_id = ? AND role = 'user' AND active = 1"
+            " ORDER BY id DESC LIMIT ?",
+            [session_id, max(int(limit), 1)],
+        )
+        return [
+            self._row_to_message_dict(row, warn_context="get_last_user_messages", summary_flag=True)
+            for row in rows
+        ]
+
     def find_pr_url_messages(self, session_ids: List[str]) -> List[Dict[str, Any]]:
         """Tool results containing ``/pull/``: a deliberately loose scan, oldest-first so the caller takes the last."""
         ids = [s for s in session_ids if s]
