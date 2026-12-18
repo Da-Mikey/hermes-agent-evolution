@@ -107,6 +107,15 @@ def get_current_session_key(default: str = "default") -> str:
     return get_session_env("HERMES_SESSION_KEY", default)
 
 
+def get_current_session_id(default: str = "") -> str:
+    """Hermes session id bound for the current approval call (the SessionDB key), or *default*.
+
+    Bound by ``model_tools._approval_observability`` for the duration of a tool dispatch;
+    callers that run outside a dispatch (bare CLI paths) get the default and must degrade.
+    """
+    return _approval_session_id.get() or default
+
+
 def _session_env(name: str) -> str:
     """Session-scoped env value, contextvar-first so one cron/-q job cannot taint
     unrelated gateway/API/TUI turns in the same process; process env is the
