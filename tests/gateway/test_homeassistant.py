@@ -184,6 +184,75 @@ class TestEventFilteringPipeline:
 
 
 # ---------------------------------------------------------------------------
+# First-sighting guard
+#
+# HA fires a state_changed with no meaningful previous state when an entity
+# first appears: a null old_state, or an 'unknown' placeholder.  That is the
+# unknown -> off / cleared (was cleared) burst on every HA restart — a first
+# sighting, not a transition, and not worth a turn per entity.
+# ---------------------------------------------------------------------------
+
+
+class TestFirstSightingDropped:
+
+    @staticmethod
+    def _raw(entity_id, old_state, new_state, new_attrs=None):
+        if isinstance(old_state, str):
+            old_state = {"state": old_state, "attributes": {}}
+        return {
+            "data": {
+                "entity_id": entity_id,
+                "old_state": old_state,
+                "new_state": {
+                    "state": new_state,
+                    "attributes": new_attrs or {"friendly_name": entity_id},
+                },
+            }
+        }
+
+    @pytest.mark.asyncio
+    async def test_null_old_state_not_forwarded(self):
+        adapter = _make_adapter(watch_domains=["update"], cooldown_seconds=0)
+        await adapter._handle_ha_event(self._raw("update.hacs_card_update", None, "off"))
+        adapter.handle_message.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_unknown_old_state_not_forwarded(self):
+        adapter = _make_adapter(
+            watch_domains=["binary_sensor", "update"], cooldown_seconds=0
+        )
+        await adapter._handle_ha_event(
+            self._raw("binary_sensor.gate_person_occupancy", "unknown", "off")
+        )
+        await adapter._handle_ha_event(
+            self._raw("update.foo_update", {"state": "unknown", "attributes": {}}, "off")
+        )
+        adapter.handle_message.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_unavailable_to_on_still_forwarded(self):
+        """Recovery from unavailable is a real transition, not a first sighting."""
+        adapter = _make_adapter(watch_domains=["binary_sensor"], cooldown_seconds=0)
+        await adapter._handle_ha_event(
+            self._raw("binary_sensor.dishwasher_remote_start", "unavailable", "on")
+        )
+        adapter.handle_message.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_dropped_first_sighting_does_not_burn_cooldown(self):
+        """A dropped first sighting must not start the per-entity cooldown,
+        or the real transition right behind it gets swallowed."""
+        adapter = _make_adapter(watch_domains=["binary_sensor"], cooldown_seconds=300)
+        await adapter._handle_ha_event(
+            self._raw("binary_sensor.dishwasher_remote_start", None, "off")
+        )
+        await adapter._handle_ha_event(
+            self._raw("binary_sensor.dishwasher_remote_start", "off", "on")
+        )
+        adapter.handle_message.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
 # Cooldown behavior
 # ---------------------------------------------------------------------------
 
