@@ -292,9 +292,42 @@ def submit_pending(session_key: str, approval: dict):
 
 
 def approve_session(session_key: str, pattern_key: str):
-    """Approve a pattern for this session only."""
+    """Approve a pattern for this session only.
+
+    #567 — the approval is also written to the durable store (with a TTL, see
+    ``tools.idempotency_store.approval_ttl_seconds``) so a gateway restart no
+    longer forgets what the user already approved for this session.
+    """
     with _lock:
         _session_approved.setdefault(session_key, set()).add(pattern_key)
+    if session_key:
+        try:
+            from tools import idempotency_store
+
+            idempotency_store.save_session_approval(session_key, pattern_key)
+        except Exception:
+            # The user did approve: keep the in-memory grant and warn — never
+            # lose the approval over a store failure.
+            logger.warning(
+                "approval: could not persist session approval for %s", session_key, exc_info=True
+            )
+
+
+def _persisted_session_approvals(session_key: str) -> set:
+    """Session approvals that survived a restart (#567).
+
+    Fails closed to the empty set: a broken store grants nothing beyond what
+    the in-memory set already holds.
+    """
+    if not session_key:
+        return set()
+    try:
+        from tools import idempotency_store
+
+        return idempotency_store.load_session_approvals(session_key)
+    except Exception:
+        logger.debug("approval: could not read persisted session approvals", exc_info=True)
+        return set()
 
 
 def _release_permission_mode_dependents(session_key: str) -> None:
@@ -340,6 +373,13 @@ def clear_session(session_key: str) -> None:
             # the prompt was withdrawn, nobody denied it.
             entry.cancelled = "the session ended before the prompt was answered"
             entry.event.set()
+    # #567 — a cleared session must not leave durable approvals behind.
+    try:
+        from tools import idempotency_store
+
+        idempotency_store.clear_session_approvals(session_key)
+    except Exception:
+        logger.debug("approval: could not clear persisted session approvals", exc_info=True)
     _release_permission_mode_dependents(session_key)
     # Session-persistent code kernels (local and remote) share this owner key and die at the same boundary so a
     # finished conversation cannot leak a live interpreter.
@@ -411,6 +451,9 @@ def is_approved(session_key: str, pattern_key: str) -> bool:
     aliases = _approval_key_aliases(pattern_key)
     with _lock:
         approved = _permanent_set() | _session_approved.get(session_key, set())
+    # #567 — a session approval given before a gateway restart is still valid
+    # until its TTL expires.
+    approved = approved | _persisted_session_approvals(session_key)
     return any(alias in approved for alias in aliases)
 
 
