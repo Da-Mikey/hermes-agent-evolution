@@ -25,10 +25,16 @@ its own migration, lock-owner and corruption-repair regime; sibling stores
 Every function is safe to call when the database cannot be opened — the caller
 decides whether a failure is fatal (the ledger records it as a gap) or merely
 worth a warning (an approval the user already gave).
+
+The durable ledger is bounded at write time (#567 rework): the stored payload is
+a redacted, truncated preview and the table keeps only the newest
+:func:`max_ledger_rows` rows. A store that persists every full argument payload,
+forever, would be a worse leak than the in-memory one it replaced.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sqlite3
@@ -42,6 +48,113 @@ logger = logging.getLogger(__name__)
 #: a test (or an operator) can shorten it without touching the code.
 DEFAULT_APPROVAL_TTL_SECONDS = 12 * 60 * 60
 APPROVAL_TTL_ENV = "HERMES_SESSION_APPROVAL_TTL_SECONDS"
+
+#: Row cap for the durable ledger — the same number as the in-memory store's
+#: ``MAX_ENTRIES`` (#574), so the two bounds cannot disagree. Newest rows win:
+#: the oldest are deleted at write time and hydration reads at most this many.
+#: Overridable by env so a test (or an operator) can shrink it without touching
+#: the code.
+MAX_LEDGER_ROWS = 2048
+LEDGER_MAX_ROWS_ENV = "HERMES_IDEMPOTENCY_LEDGER_MAX_ROWS"
+
+#: Preview shape, shared with the in-memory bound (#574): a retained string is
+#: redacted then cut to MAX_PREVIEW_VALUE_CHARS with a visible '…[+N chars]'
+#: marker, containers keep at most MAX_PREVIEW_ITEMS items, and nesting stops
+#: at MAX_PREVIEW_DEPTH. A stored row is a preview, never the whole payload.
+MAX_PREVIEW_VALUE_CHARS = 512
+MAX_PREVIEW_ITEMS = 8
+MAX_PREVIEW_DEPTH = 3
+
+# Resolved lazily by _resolve_redactor() — agent.redact is not imported at
+# module load, so this module stays importable from anywhere in the tree.
+_REDACT_FN: Any = None
+_REDACT_RESOLVED = False
+
+
+def max_ledger_rows() -> int:
+    """Row cap for the durable ledger, overridable by env for tests/ops."""
+    raw = (os.environ.get(LEDGER_MAX_ROWS_ENV) or "").strip()
+    if raw:
+        try:
+            value = int(raw)
+            if value > 0:
+                return value
+        except ValueError:
+            logger.warning(
+                "idempotency_store: ignoring non-numeric %s=%r",
+                LEDGER_MAX_ROWS_ENV,
+                raw,
+            )
+    return MAX_LEDGER_ROWS
+
+
+def _resolve_redactor() -> Any:
+    """Resolve the project redactor once, without a module-load import cycle."""
+    global _REDACT_FN, _REDACT_RESOLVED
+    if not _REDACT_RESOLVED:
+        _REDACT_RESOLVED = True
+        try:
+            from agent.redact import redact_sensitive_text as _fn
+
+            _REDACT_FN = _fn
+        except Exception:
+            _REDACT_FN = None
+    return _REDACT_FN
+
+
+def _preview_text(text: str) -> str:
+    """Redact, then bound, one string value. Fails closed on the redactor."""
+    redact = _resolve_redactor()
+    if redact is None:
+        return "<redactor-unavailable: value not retained>"
+    try:
+        text = redact(text, force=True)
+    except Exception:
+        return "<redaction-failed: value not retained>"
+    if len(text) <= MAX_PREVIEW_VALUE_CHARS:
+        return text
+    return (
+        text[:MAX_PREVIEW_VALUE_CHARS]
+        + f"…[+{len(text) - MAX_PREVIEW_VALUE_CHARS} chars]"
+    )
+
+
+def _preview_value(value: Any, depth: int = 0) -> Any:
+    if depth > MAX_PREVIEW_DEPTH:
+        return "<…: depth limit>"
+    if isinstance(value, str):
+        return _preview_text(value)
+    if isinstance(value, dict):
+        out = {
+            k: _preview_value(v, depth + 1)
+            for k, v in list(value.items())[:MAX_PREVIEW_ITEMS]
+        }
+        if len(value) > MAX_PREVIEW_ITEMS:
+            out["…"] = f"<+{len(value) - MAX_PREVIEW_ITEMS} keys>"
+        return out
+    if isinstance(value, (list, tuple)):
+        out_list = [
+            _preview_value(v, depth + 1) for v in list(value)[:MAX_PREVIEW_ITEMS]
+        ]
+        if len(value) > MAX_PREVIEW_ITEMS:
+            out_list.append(f"<+{len(value) - MAX_PREVIEW_ITEMS} items>")
+        return out_list
+    return value
+
+
+def preview_arguments_json(arguments_json: str) -> str:
+    """Return a bounded, redacted preview of an argument payload.
+
+    The idempotency key lives in its own column and is computed from the FULL
+    arguments before this runs, so trimming the payload cannot change which
+    call a row answers for — ``lookup`` / ``replay_or_fork`` still match.
+    """
+    try:
+        parsed = json.loads(arguments_json)
+    except (TypeError, ValueError):
+        return _preview_text(str(arguments_json))
+    return json.dumps(_preview_value(parsed), sort_keys=True, default=str)
+
 
 _SCHEMA_DDL = (
     """
@@ -95,13 +208,19 @@ def _transaction():
 
 
 def load_ledger_entries() -> List[Dict[str, Any]]:
-    """Return every persisted ledger row, oldest first."""
+    """Return the persisted ledger rows, oldest first, bounded to the cap.
+
+    Rows past :func:`max_ledger_rows` are never hydrated: a store that was
+    written before the bound existed must not be read whole into process
+    memory on the first lookup after a restart.
+    """
     with _transaction() as conn:
         rows = conn.execute(
             "SELECT idempotency_key, tool_name, arguments_json, result_digest, recorded_at "
-            "FROM idempotency_ledger ORDER BY recorded_at"
+            "FROM idempotency_ledger ORDER BY recorded_at DESC, rowid DESC LIMIT ?",
+            (max_ledger_rows(),),
         ).fetchall()
-    return [
+    entries = [
         {
             "idempotency_key": row["idempotency_key"],
             "tool_name": row["tool_name"],
@@ -111,6 +230,8 @@ def load_ledger_entries() -> List[Dict[str, Any]]:
         }
         for row in rows
     ]
+    entries.reverse()
+    return entries
 
 
 def save_ledger_entry(
@@ -122,7 +243,13 @@ def save_ledger_entry(
     recorded_at: str,
 ) -> None:
     """Insert or update one ledger row (first-writer-wins on the call itself,
-    the digest is refreshed when a result is later observed)."""
+    the digest is refreshed when a result is later observed).
+
+    The payload is stored as a bounded preview (:func:`preview_arguments_json`)
+    and the table is pruned to the newest :func:`max_ledger_rows` rows, so the
+    durable ledger cannot grow without limit.
+    """
+    bounded_json = preview_arguments_json(arguments_json)
     with _transaction() as conn:
         conn.execute(
             "INSERT INTO idempotency_ledger "
@@ -130,7 +257,14 @@ def save_ledger_entry(
             "VALUES (?, ?, ?, ?, ?) "
             "ON CONFLICT(idempotency_key) DO UPDATE SET "
             "result_digest = COALESCE(excluded.result_digest, idempotency_ledger.result_digest)",
-            (idempotency_key, tool_name, arguments_json, result_digest, recorded_at),
+            (idempotency_key, tool_name, bounded_json, result_digest, recorded_at),
+        )
+        conn.execute(
+            "DELETE FROM idempotency_ledger WHERE idempotency_key NOT IN ("
+            "SELECT idempotency_key FROM idempotency_ledger "
+            "ORDER BY recorded_at DESC, rowid DESC LIMIT ?"
+            ")",
+            (max_ledger_rows(),),
         )
 
 
