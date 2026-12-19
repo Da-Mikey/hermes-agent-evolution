@@ -300,14 +300,53 @@ class ToolCallLog:
     The log is keyed by idempotency key so a restore-time lookup can answer
     "has this exact intent already executed?" in O(1). Slice B consults this
     to replay-or-fork.
+
+    #567 — the log is backed by a sqlite store (``tools.idempotency_store``) so
+    a gateway restart no longer erases the evidence that an irreversible
+    intent was already executed. Entries are loaded on construction and
+    written through on :meth:`record`. ``persist=False`` gives the old
+    in-memory-only behaviour for callers that want a scratch log.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, persist: bool = True) -> None:
         self._lock = threading.Lock()
         self._entries: Dict[str, LoggedToolCall] = {}
         # #568 — a write that failed is itself a fact worth keeping. Kept apart
         # from _entries so a failure can never be mistaken for a recorded call.
         self._failures: List[Dict[str, Any]] = []
+        self._persist = persist
+        if persist:
+            self._load_persisted()
+
+    def _load_persisted(self) -> None:
+        """Hydrate entries recorded by an earlier process. Never raises: an
+        unreadable store leaves an empty log rather than breaking dispatch."""
+        try:
+            from tools import idempotency_store
+
+            rows = idempotency_store.load_ledger_entries()
+        except Exception as exc:
+            logger.warning(
+                "tool_call_log: could not restore the persisted ledger (%s: %s) — "
+                "starting with an empty log",
+                type(exc).__name__,
+                exc,
+            )
+            return
+        for row in rows:
+            try:
+                arguments = json.loads(row["arguments_json"])
+            except (TypeError, ValueError):
+                arguments = {}
+            key = row["idempotency_key"]
+            self._entries[key] = LoggedToolCall(
+                tool_name=row["tool_name"],
+                arguments=arguments,
+                idempotency_key=key,
+                classified=classify_fields(row["tool_name"], arguments),
+                recorded_at=row["recorded_at"],
+                result_digest=row["result_digest"],
+            )
 
     def record(
         self,
@@ -340,9 +379,27 @@ class ToolCallLog:
             if existing is not None:
                 if result is not None:
                     existing.result_digest = entry.result_digest
-                return existing
-            self._entries[key] = entry
-        return entry
+                merged = existing
+            else:
+                self._entries[key] = entry
+                merged = entry
+        if self._persist:
+            # Write-through. A store that cannot be written raises here so the
+            # dispatch path records the gap (record_dispatch → record_failure)
+            # instead of this call vanishing silently.
+            self._persist_entry(merged)
+        return merged
+
+    def _persist_entry(self, entry: LoggedToolCall) -> None:
+        from tools import idempotency_store
+
+        idempotency_store.save_ledger_entry(
+            idempotency_key=entry.idempotency_key,
+            tool_name=entry.tool_name,
+            arguments_json=json.dumps(entry.arguments, sort_keys=True, default=str),
+            result_digest=entry.result_digest,
+            recorded_at=entry.recorded_at,
+        )
 
     def lookup(
         self, tool_name: str, arguments: Dict[str, Any]
@@ -403,9 +460,19 @@ class ToolCallLog:
             return list(self._failures)
 
     def clear(self) -> None:
+        """Drop every entry — memory and, when persisted, the stored ledger.
+
+        An explicit wipe, not a restart: a new process hydrates from the store
+        (see ``_load_persisted``), so surviving a restart does not depend on
+        this method keeping anything.
+        """
         with self._lock:
             self._entries.clear()
             self._failures.clear()
+        if self._persist:
+            from tools import idempotency_store
+
+            idempotency_store.clear_ledger()
 
 
 def _digest_result(result: Any) -> Optional[str]:

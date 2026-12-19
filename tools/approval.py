@@ -23,21 +23,37 @@ from typing import Optional
 from utils import env_var_enabled, is_truthy_value
 from tools import approval_context
 from tools.approval_context import (
-    _get_session_platform, _is_cron_approval_context,
-    _is_gateway_approval_context, _is_interactive_cli, _is_single_query_approval_context,
-    _is_unattended_platform_approval_context, _resolve_cli_approval_callback, _should_fall_through_to_cli_approval,
-    _tirith_fail_open, get_current_session_key,
+    _get_session_platform,
+    _is_cron_approval_context,
+    _is_gateway_approval_context,
+    _is_interactive_cli,
+    _is_single_query_approval_context,
+    _is_unattended_platform_approval_context,
+    _resolve_cli_approval_callback,
+    _should_fall_through_to_cli_approval,
+    _tirith_fail_open,
+    get_current_session_key,
 )
 from tools.approval_detection import (
-    _approval_key_aliases, _check_sudo_stdin_guard, detect_content_rule_keys, detect_dangerous_command,
+    _approval_key_aliases,
+    _check_sudo_stdin_guard,
+    detect_content_rule_keys,
+    detect_dangerous_command,
     detect_hardline_command,
 )
 from tools.approval_floors import (
-    _command_matches_permanent_allowlist, _hardline_block_result, _match_user_deny_rule, _sudo_stdin_block_result,
+    _command_matches_permanent_allowlist,
+    _hardline_block_result,
+    _match_user_deny_rule,
+    _sudo_stdin_block_result,
     _user_deny_block_result,
 )
 from tools.approval_gateway_wait import _await_gateway_decision
-from tools.approval_prompt import _present_with_selected_transport, _transport_choice, prompt_dangerous_approval
+from tools.approval_prompt import (
+    _present_with_selected_transport,
+    _transport_choice,
+    prompt_dangerous_approval,
+)
 from tools.approval_smart import _smart_verdict
 
 logger = logging.getLogger(__name__)
@@ -113,7 +129,9 @@ _DENIAL_TALLY_MAX_SESSIONS = 256
 def _get_denial_breaker_threshold() -> int:
     """``approvals.denial_breaker_threshold``: default 3; 0 or negative disables."""
     try:
-        return int(approval_context._get_approval_config().get("denial_breaker_threshold", 3))
+        return int(
+            approval_context._get_approval_config().get("denial_breaker_threshold", 3)
+        )
     except (ValueError, TypeError):
         return 3
 
@@ -147,7 +165,9 @@ def _denial_breaker_addendum(session_key: str) -> str:
     # whole point of #82846 is that the hang was invisible. Log the elapsed time and error class too.
     logger.warning(
         "Smart-approval circuit breaker tripped for session %s: %d consecutive denials (threshold %d)",
-        session_key, count, threshold,
+        session_key,
+        count,
+        threshold,
     )
     return (
         f" CIRCUIT BREAKER: {count} consecutive commands were blocked by "
@@ -155,12 +175,13 @@ def _denial_breaker_addendum(session_key: str) -> str:
         "operation. Report the blocked operation to the user and either ask them to run it manually or use /approve."
     )
 
+
 # --- Gateway approval queue (the blocking wait loop lives in approval_gateway_wait) ---------------------------------
 
 
 # Optional free-text reason supplied with an explicit deny (``/deny <reason>``) so the agent can adapt
 # instead of only hearing "denied". Ported from qwibitai/nanoclaw#2832.
-_gateway_queues: dict[str, list] = {}        # session_key → [_ApprovalEntry, …]
+_gateway_queues: dict[str, list] = {}  # session_key → [_ApprovalEntry, …]
 _gateway_notify_cbs: dict[str, object] = {}  # session_key → callable(approval_data)
 
 
@@ -180,10 +201,13 @@ def unregister_gateway_notify(session_key: str) -> None:
             entry.event.set()
 
 
-def resolve_gateway_approval(session_key: str, choice: str,
-                             resolve_all: bool = False,
-                             reason: Optional[str] = None,
-                             request_id: Optional[str] = None) -> int:
+def resolve_gateway_approval(
+    session_key: str,
+    choice: str,
+    resolve_all: bool = False,
+    reason: Optional[str] = None,
+    request_id: Optional[str] = None,
+) -> int:
     """Unblock waiting agent thread(s) from the gateway's /approve or /deny handler.
 
     *resolve_all* resolves every pending approval (``/approve all``); otherwise the oldest
@@ -195,7 +219,9 @@ def resolve_gateway_approval(session_key: str, choice: str,
         if not queue:
             return 0
         if request_id:
-            targets = [entry for entry in queue if entry.data.get("request_id") == request_id]
+            targets = [
+                entry for entry in queue if entry.data.get("request_id") == request_id
+            ]
             if not targets:
                 return 0
             queue[:] = [entry for entry in queue if entry not in targets]
@@ -292,9 +318,46 @@ def submit_pending(session_key: str, approval: dict):
 
 
 def approve_session(session_key: str, pattern_key: str):
-    """Approve a pattern for this session only."""
+    """Approve a pattern for this session only.
+
+    #567 — the approval is also written to the durable store (with a TTL, see
+    ``tools.idempotency_store.approval_ttl_seconds``) so a gateway restart no
+    longer forgets what the user already approved for this session.
+    """
     with _lock:
         _session_approved.setdefault(session_key, set()).add(pattern_key)
+    if session_key:
+        try:
+            from tools import idempotency_store
+
+            idempotency_store.save_session_approval(session_key, pattern_key)
+        except Exception:
+            # The user did approve: keep the in-memory grant and warn — never
+            # lose the approval over a store failure.
+            logger.warning(
+                "approval: could not persist session approval for %s",
+                session_key,
+                exc_info=True,
+            )
+
+
+def _persisted_session_approvals(session_key: str) -> set:
+    """Session approvals that survived a restart (#567).
+
+    Fails closed to the empty set: a broken store grants nothing beyond what
+    the in-memory set already holds.
+    """
+    if not session_key:
+        return set()
+    try:
+        from tools import idempotency_store
+
+        return idempotency_store.load_session_approvals(session_key)
+    except Exception:
+        logger.debug(
+            "approval: could not read persisted session approvals", exc_info=True
+        )
+        return set()
 
 
 def _release_permission_mode_dependents(session_key: str) -> None:
@@ -306,7 +369,11 @@ def _release_permission_mode_dependents(session_key: str) -> None:
 
         release_computer_use_session(session_key)
     except Exception:
-        logger.debug("Failed to release permission-mode dependent resources for %s", session_key, exc_info=True)
+        logger.debug(
+            "Failed to release permission-mode dependent resources for %s",
+            session_key,
+            exc_info=True,
+        )
 
 
 def _set_session_yolo(session_key: str, enabled: bool) -> None:
@@ -340,11 +407,22 @@ def clear_session(session_key: str) -> None:
             # the prompt was withdrawn, nobody denied it.
             entry.cancelled = "the session ended before the prompt was answered"
             entry.event.set()
+    # #567 — a cleared session must not leave durable approvals behind.
+    try:
+        from tools import idempotency_store
+
+        idempotency_store.clear_session_approvals(session_key)
+    except Exception:
+        logger.debug(
+            "approval: could not clear persisted session approvals", exc_info=True
+        )
     _release_permission_mode_dependents(session_key)
     # Session-persistent code kernels (local and remote) share this owner key and die at the same boundary so a
     # finished conversation cannot leak a live interpreter.
-    for module, shutdown in (("tools.code_kernel", "shutdown_kernels_for_owner"),
-                             ("tools.code_kernel_remote", "shutdown_remote_kernels_for_owner")):
+    for module, shutdown in (
+        ("tools.code_kernel", "shutdown_kernels_for_owner"),
+        ("tools.code_kernel_remote", "shutdown_remote_kernels_for_owner"),
+    ):
         try:
             getattr(importlib.import_module(module), shutdown)(session_key)
         except Exception:
@@ -378,6 +456,7 @@ def _permanent_set() -> set:
     secondary's "always" choice be written back into the launch profile's config. Callers hold ``_lock``.
     """
     from hermes_constants import get_hermes_home_override, hermes_home_key
+
     if get_hermes_home_override() is None:
         approved, key = _permanent_approved, ""
     else:
@@ -411,6 +490,9 @@ def is_approved(session_key: str, pattern_key: str) -> bool:
     aliases = _approval_key_aliases(pattern_key)
     with _lock:
         approved = _permanent_set() | _session_approved.get(session_key, set())
+    # #567 — a session approval given before a gateway restart is still valid
+    # until its TTL expires.
+    approved = approved | _persisted_session_approvals(session_key)
     return any(alias in approved for alias in aliases)
 
 
@@ -452,15 +534,18 @@ def _persist_choice(session_key: str, choice: str, warnings: list[tuple]) -> Non
 
 # --- Config persistence for permanent allowlist ---------------------------------------------------------------------
 
+
 def _read_permanent_allowlist() -> set:
     """``command_allowlist`` of the active profile's config as a set (empty on malformed input)."""
     from hermes_cli.config import load_config_readonly
+
     config = load_config_readonly()
     raw = config.get("command_allowlist")
     legacy = isinstance(raw, str)
     if legacy:
         # Old config-set versions serialized list values as scalar strings.
         import yaml
+
         try:
             raw = yaml.safe_load(raw)
         except yaml.YAMLError:
@@ -468,10 +553,14 @@ def _read_permanent_allowlist() -> set:
     if raw is None and not legacy:
         raw = []
     if not isinstance(raw, list) or any(not isinstance(item, str) for item in raw):
-        logger.warning("Ignoring malformed command_allowlist; configure a list of strings.")
+        logger.warning(
+            "Ignoring malformed command_allowlist; configure a list of strings."
+        )
         return set()
     if legacy:
-        logger.warning("Recovered legacy string command_allowlist; re-save it as a list of strings.")
+        logger.warning(
+            "Recovered legacy string command_allowlist; re-save it as a list of strings."
+        )
     return set(raw)
 
 
@@ -486,6 +575,7 @@ _permanent_baseline_by_home: dict[str, set] = {}
 
 def _baseline_key() -> str:
     from hermes_constants import get_hermes_home_override, hermes_home_key
+
     return "" if get_hermes_home_override() is None else hermes_home_key()
 
 
@@ -521,6 +611,7 @@ def save_permanent_allowlist(patterns: set):
     """
     try:
         from hermes_cli.config import load_config, save_config
+
         config = load_config()
         on_disk = set(config.get("command_allowlist", []) or [])
         with _lock:
@@ -539,11 +630,16 @@ def save_permanent_allowlist(patterns: set):
 
 # --- Bypass check (yolo / mode=off) ---------------------------------------------------------------------------------
 
+
 def is_approval_bypass_active_for_session(session_key: str) -> bool:
     """Canonical three-source bypass check: process ``--yolo`` (frozen at import), the
     session-scoped gateway ``/yolo`` toggle, ``approvals.mode: off``. Pure bypass
     sub-expression only — hardline blocklist / permanent allowlist are the caller's job."""
-    return (_YOLO_MODE_FROZEN or is_session_yolo_enabled(session_key) or approval_context._get_approval_mode() == "off")
+    return (
+        _YOLO_MODE_FROZEN
+        or is_session_yolo_enabled(session_key)
+        or approval_context._get_approval_mode() == "off"
+    )
 
 
 def is_approval_bypass_active() -> bool:
@@ -552,6 +648,7 @@ def is_approval_bypass_active() -> bool:
 
 
 # --- Result builders shared by the gates ----------------------------------------------------------------------------
+
 
 def _approved() -> dict:
     return {"approved": True, "message": None}
@@ -571,29 +668,56 @@ _USER_SUMMARIES = {
 
 def _user_summary(outcome: str, noun: str = "command") -> str:
     from tools.approval_context import _get_approval_timeout, format_approval_window
+
     window = format_approval_window(_get_approval_timeout())
-    return _USER_SUMMARIES.get(outcome, "This {noun} did not run.").format(noun=noun, minutes=window)
+    return _USER_SUMMARIES.get(outcome, "This {noun} did not run.").format(
+        noun=noun, minutes=window
+    )
 
 
-def _denied(message: str, *, pattern_key: str, description: str, outcome: str, noun: str = "command",
-            **extra) -> dict:
+def _denied(
+    message: str,
+    *,
+    pattern_key: str,
+    description: str,
+    outcome: str,
+    noun: str = "command",
+    **extra,
+) -> dict:
     """Standard non-consent result: the agent must not retry or rephrase. ``user_summary`` is the
     one-line human reading of the same outcome (see ``_USER_SUMMARIES``)."""
-    return {"approved": False, "message": message, "pattern_key": pattern_key,
-            "description": description, "outcome": outcome, "user_consent": False,
-            "user_summary": _user_summary(outcome, noun), **extra}
+    return {
+        "approved": False,
+        "message": message,
+        "pattern_key": pattern_key,
+        "description": description,
+        "outcome": outcome,
+        "user_consent": False,
+        "user_summary": _user_summary(outcome, noun),
+        **extra,
+    }
 
 
 def _blocked(message: str, *, pattern_key: str, description: str) -> dict:
     """Non-interactive block (cron / -q / unattended / no-human): no consent keys."""
-    return {"approved": False, "message": message, "pattern_key": pattern_key, "description": description}
+    return {
+        "approved": False,
+        "message": message,
+        "pattern_key": pattern_key,
+        "description": description,
+    }
 
 
 def _user_approved(session_key: str, description: str) -> dict:
     """A human approval (incl. ESCALATE-then-approve or a smart-DENY owner
     override) resets the consecutive-denial tally."""
     _reset_denials(session_key)
-    return {"approved": True, "message": None, "user_approved": True, "description": description}
+    return {
+        "approved": True,
+        "message": None,
+        "user_approved": True,
+        "description": description,
+    }
 
 
 def _gateway_notify_cb(session_key: str):
@@ -601,9 +725,17 @@ def _gateway_notify_cb(session_key: str):
         return _gateway_notify_cbs.get(session_key)
 
 
-def _pending_result(spec, session_key: str, *, command: str, description: str,
-                    pattern_key: str, pattern_keys: list[str], body: str | None,
-                    smart_denied: bool) -> dict:
+def _pending_result(
+    spec,
+    session_key: str,
+    *,
+    command: str,
+    description: str,
+    pattern_key: str,
+    pattern_keys: list[str],
+    body: str | None,
+    smart_denied: bool,
+) -> dict:
     """Queue an approval nobody can answer right now (no gateway notifier, no CLI panel) for
     ``/approve`` / ``/deny`` review. Command/code gates return the backward-compatible
     ``pending_approval`` shape (``pattern_keys`` + STOP text); the action gate ``approval_required``."""
@@ -616,15 +748,24 @@ def _pending_result(spec, session_key: str, *, command: str, description: str,
     submit_pending(session_key, pending)
     if not spec.pending_keys:
         return {
-            "approved": False, "pattern_key": pattern_key, "status": "approval_required",
-            "command": command, "description": description,
-            "message": (f"⚠️ This action is potentially dangerous ({description}). "
-                        f"Asking the user for approval.\n\n**Target:**\n```\n{command}\n```"),
+            "approved": False,
+            "pattern_key": pattern_key,
+            "status": "approval_required",
+            "command": command,
+            "description": description,
+            "message": (
+                f"⚠️ This action is potentially dangerous ({description}). "
+                f"Asking the user for approval.\n\n**Target:**\n```\n{command}\n```"
+            ),
         }
     body = body or f"**Command:**\n```\n{command}\n```"
     result = {
-        "approved": False, "pattern_key": pattern_key, "status": "pending_approval",
-        "approval_pending": True, "command": command, "description": description,
+        "approved": False,
+        "pattern_key": pattern_key,
+        "status": "pending_approval",
+        "approval_pending": True,
+        "command": command,
+        "description": description,
         "message": (
             f"⚠️ {description}. Asking the user for approval.\n\n{body}\n\n"
             f"STOP: do NOT re-run, rephrase, or re-issue this {spec.noun} — each "
@@ -639,14 +780,16 @@ def _pending_result(spec, session_key: str, *, command: str, description: str,
 
 # --- Unattended contexts (nobody present to answer a prompt) --------------------------------------------------------
 
+
 @dataclass(frozen=True)
 class _Unattended:
     """One non-interactive context and the text every gate uses to explain it."""
-    name: str       # "single_query" | "cron" | "unattended"
-    cfg_key: str    # approvals.<cfg_key>: approve|deny
-    clause: str     # "why nobody can approve" (lower-case sentence fragment)
-    scope: str      # "in cron jobs" — completes "To allow ... {scope}"
-    trust: str      # execute_code: "approve only if {trust}"
+
+    name: str  # "single_query" | "cron" | "unattended"
+    cfg_key: str  # approvals.<cfg_key>: approve|deny
+    clause: str  # "why nobody can approve" (lower-case sentence fragment)
+    scope: str  # "in cron jobs" — completes "To allow ... {scope}"
+    trust: str  # execute_code: "approve only if {trust}"
 
     def mode(self) -> str:
         # Looked up on the defining module at call time so tests patching the getters keep working.
@@ -664,27 +807,39 @@ class _Unattended:
         return getter()
 
     def block_message(self, subject: str, *, noun: str, advice: str) -> str:
-        return (f"BLOCKED: {subject} but {self.clause}. {advice} To allow {noun} {self.scope}, set "
-                f"approvals.{self.cfg_key}: approve in config.yaml.")
+        return (
+            f"BLOCKED: {subject} but {self.clause}. {advice} To allow {noun} {self.scope}, set "
+            f"approvals.{self.cfg_key}: approve in config.yaml."
+        )
 
     @property
     def exec_tail(self) -> str:
-        return (f"{self.clause[0].upper()}{self.clause[1:]}. Use normal tools "
-                f"instead, or set approvals.{self.cfg_key}: approve only if {self.trust}.")
+        return (
+            f"{self.clause[0].upper()}{self.clause[1:]}. Use normal tools "
+            f"instead, or set approvals.{self.cfg_key}: approve only if {self.trust}."
+        )
 
 
 _SINGLE_QUERY_CTX = _Unattended(
-    "single_query", "single_query_mode",
+    "single_query",
+    "single_query_mode",
     "single-query mode (-q) runs without a user present to approve it",
-    "in single-query mode", "this single-query run is intentionally trusted",
+    "in single-query mode",
+    "this single-query run is intentionally trusted",
 )
 _CRON_CTX = _Unattended(
-    "cron", "cron_mode", "cron jobs run without a user present to approve it",
-    "in cron jobs", "this cron profile is intentionally trusted",
+    "cron",
+    "cron_mode",
+    "cron jobs run without a user present to approve it",
+    "in cron jobs",
+    "this cron profile is intentionally trusted",
 )
 _SUBAGENT_CTX = _Unattended(
-    "subagent", "subagent_mode", "subagents run without a user present to approve it",
-    "in subagents", "this subagent run is intentionally trusted",
+    "subagent",
+    "subagent_mode",
+    "subagents run without a user present to approve it",
+    "in subagents",
+    "this subagent run is intentionally trusted",
 )
 
 
@@ -700,12 +855,16 @@ def _unattended_contexts() -> list[_Unattended]:
     if _is_cron_approval_context():
         contexts.append(_CRON_CTX)
     elif _is_unattended_platform_approval_context():
-        contexts.append(_Unattended(
-            "unattended", "unattended_mode",
-            "this session runs on an unattended platform "
-            f"({_get_session_platform()}) with no user present to approve it",
-            "on unattended platforms", "sessions on this surface are intentionally trusted",
-        ))
+        contexts.append(
+            _Unattended(
+                "unattended",
+                "unattended_mode",
+                "this session runs on an unattended platform "
+                f"({_get_session_platform()}) with no user present to approve it",
+                "on unattended platforms",
+                "sessions on this surface are intentionally trusted",
+            )
+        )
     return contexts
 
 
@@ -718,7 +877,9 @@ def _unapproved_findings(command: str, approved) -> tuple[list[str], str] | None
     if not is_dangerous:
         return None
     findings = [(pattern_key, description)]
-    findings += [(key, key) for key in detect_content_rule_keys(command) if key != pattern_key]
+    findings += [
+        (key, key) for key in detect_content_rule_keys(command) if key != pattern_key
+    ]
     pending = [(key, text) for key, text in findings if not approved(key)]
     if not pending:
         return None
@@ -737,9 +898,14 @@ def _unattended_deny(command: str, ctx: _Unattended) -> dict | None:
         return None
 
     def block(subject: str) -> dict:
-        return {"approved": False, "message": ctx.block_message(
-            subject, noun="dangerous commands",
-            advice="Find an alternative approach that avoids this command.")}
+        return {
+            "approved": False,
+            "message": ctx.block_message(
+                subject,
+                noun="dangerous commands",
+                advice="Find an alternative approach that avoids this command.",
+            ),
+        }
 
     pending = _unapproved_findings(command, _is_permanently_approved)
     if pending is not None:
@@ -750,8 +916,11 @@ def _unattended_deny(command: str, ctx: _Unattended) -> dict | None:
         return result
     tirith = _tirith_scan(command)
     if tirith.get("configuration_error"):
-        return {"approved": False, "message": tirith["summary"],
-                "failure_class": "configuration_error"}
+        return {
+            "approved": False,
+            "message": tirith["summary"],
+            "failure_class": "configuration_error",
+        }
     if tirith.get("action") in ("block", "warn"):
         return block(_format_tirith_description(tirith))
     return None
@@ -763,22 +932,23 @@ def _unattended_deny(command: str, ctx: _Unattended) -> dict | None:
 # override is one operation) cannot drift between gates. Only wording and a few policy knobs differ per flavor; they
 # live in _GateSpec.
 
+
 @dataclass(frozen=True)
 class _GateSpec:
-    noun: str                 # "command" | "code" — for the pending STOP text
-    transport: bool           # offer the selected plugin transport first
-    user_approved: bool       # human approval resets the denial tally
-    redact_cli: bool          # CLI prompt + hooks see the redacted copy
-    pending_keys: bool        # pending fallback: redacted ``pending_approval`` shape with
-                              # pattern_keys (True) vs raw ``approval_required`` (False)
+    noun: str  # "command" | "code" — for the pending STOP text
+    transport: bool  # offer the selected plugin transport first
+    user_approved: bool  # human approval resets the denial tally
+    redact_cli: bool  # CLI prompt + hooks see the redacted copy
+    pending_keys: bool  # pending fallback: redacted ``pending_approval`` shape with
+    # pattern_keys (True) vs raw ``approval_required`` (False)
     # Message templates. ``{breaker}`` = the denial circuit-breaker addendum,
     # read only where a template shows it (reading it logs when tripped).
     notify_failed: str
-    gateway_refused: str      # {reason}{reason_addendum}{timeout_addendum}{breaker}
-    transport_denied: str     # {breaker}
-    cli_timeout: str          # {breaker}
-    cli_denied: str           # {description}{breaker}
-    smart_log: str            # {command}{description}{session_key}
+    gateway_refused: str  # {reason}{reason_addendum}{timeout_addendum}{breaker}
+    transport_denied: str  # {breaker}
+    cli_timeout: str  # {breaker}
+    cli_denied: str  # {description}{breaker}
+    smart_log: str  # {command}{description}{session_key}
 
 
 _STOP_COMMAND = (
@@ -793,22 +963,32 @@ _STOP_ACTION = (
 )
 
 _COMMAND_GATE = _GateSpec(
-    noun="command", transport=True, user_approved=True, redact_cli=False, pending_keys=True,
+    noun="command",
+    transport=True,
+    user_approved=True,
+    redact_cli=False,
+    pending_keys=True,
     notify_failed="BLOCKED: Failed to send approval request to user. Do NOT retry.",
-    gateway_refused="BLOCKED: Command {reason}.{reason_addendum}" + _STOP_COMMAND
-                    + "{timeout_addendum}{breaker}",
+    gateway_refused="BLOCKED: Command {reason}.{reason_addendum}"
+    + _STOP_COMMAND
+    + "{timeout_addendum}{breaker}",
     transport_denied=(
         "BLOCKED: User denied this command through the selected approval "
         "transport. The user has NOT consented to this action. Do NOT retry or "
         "attempt the same outcome through another route.{breaker}"
     ),
-    cli_timeout="BLOCKED: Command timed out without user response." + _STOP_COMMAND
-                + " Silence is not consent.{breaker}",
+    cli_timeout="BLOCKED: Command timed out without user response."
+    + _STOP_COMMAND
+    + " Silence is not consent.{breaker}",
     cli_denied="BLOCKED: User denied this command." + _STOP_COMMAND + "{breaker}",
     smart_log="Smart approval: auto-approved '{command}' ({description})",
 )
 _EXECUTE_CODE_GATE = _GateSpec(
-    noun="code", transport=True, user_approved=True, redact_cli=True, pending_keys=True,
+    noun="code",
+    transport=True,
+    user_approved=True,
+    redact_cli=True,
+    pending_keys=True,
     notify_failed="BLOCKED: Failed to send execute_code approval request to user. Do NOT retry.",
     gateway_refused=(
         "BLOCKED: execute_code script {reason}.{reason_addendum} The user has "
@@ -818,8 +998,9 @@ _EXECUTE_CODE_GATE = _GateSpec(
     transport_denied=(
         "BLOCKED: User denied execute_code through the selected approval transport. The user has NOT consented."
     ),
-    cli_timeout="BLOCKED: Action timed out without user response." + _STOP_ACTION
-                + " Silence is not consent.{breaker}",
+    cli_timeout="BLOCKED: Action timed out without user response."
+    + _STOP_ACTION
+    + " Silence is not consent.{breaker}",
     cli_denied=(
         "BLOCKED: User denied execute_code script execution (matched "
         "'{description}'). Do NOT retry — the user has explicitly rejected it.{breaker}"
@@ -829,13 +1010,19 @@ _EXECUTE_CODE_GATE = _GateSpec(
 # Plugin-escalated tool calls / protected writes: no transport, no breaker,
 # no user_approved marker (parity with the historical gate).
 _ACTION_GATE = _GateSpec(
-    noun="action", transport=False, user_approved=False, redact_cli=False, pending_keys=False,
+    noun="action",
+    transport=False,
+    user_approved=False,
+    redact_cli=False,
+    pending_keys=False,
     notify_failed="BLOCKED: Failed to send approval request to user. Do NOT retry.",
-    gateway_refused="BLOCKED: Action {reason}.{reason_addendum}" + _STOP_ACTION
-                    + "{timeout_addendum}",
+    gateway_refused="BLOCKED: Action {reason}.{reason_addendum}"
+    + _STOP_ACTION
+    + "{timeout_addendum}",
     transport_denied="",
-    cli_timeout="BLOCKED: Action timed out without user response." + _STOP_ACTION
-                + " Silence is not consent.",
+    cli_timeout="BLOCKED: Action timed out without user response."
+    + _STOP_ACTION
+    + " Silence is not consent.",
     cli_denied=(
         "BLOCKED: User denied this potentially dangerous action (matched "
         "'{description}'). Do NOT retry — the user has explicitly rejected it."
@@ -844,9 +1031,16 @@ _ACTION_GATE = _GateSpec(
 )
 
 
-def _smart_gate(spec: _GateSpec, command: str, description: str, pattern_key: str,
-                pattern_keys: list[str], session_key: str, *,
-                human_present: bool) -> tuple[dict | None, bool]:
+def _smart_gate(
+    spec: _GateSpec,
+    command: str,
+    description: str,
+    pattern_key: str,
+    pattern_keys: list[str],
+    session_key: str,
+    *,
+    human_present: bool,
+) -> tuple[dict | None, bool]:
     """Guardian-LLM step -> ``(result, smart_denied_for_owner)``: a result ends the gate;
     ``smart_denied_for_owner`` means an interactive owner may still override the DENY for this
     one operation (once/deny only, nothing persists).
@@ -856,11 +1050,22 @@ def _smart_gate(spec: _GateSpec, command: str, description: str, pattern_key: st
     counts toward the denial breaker even when an owner may override it. ESCALATE follows the
     normal, potentially persistent manual behavior.
     """
-    verdict = _smart_verdict(command, description, pattern_key, pattern_keys, session_key)
+    verdict = _smart_verdict(
+        command, description, pattern_key, pattern_keys, session_key
+    )
     if verdict == "approve":
         _reset_denials(session_key)
-        logger.debug(spec.smart_log.format(command=command[:60], description=description, session_key=session_key))
-        return {"approved": True, "message": None, "smart_approved": True, "description": description}, False
+        logger.debug(
+            spec.smart_log.format(
+                command=command[:60], description=description, session_key=session_key
+            )
+        )
+        return {
+            "approved": True,
+            "message": None,
+            "smart_approved": True,
+            "description": description,
+        }, False
     if verdict != "deny":
         return None, False
     _record_denial(session_key)
@@ -870,17 +1075,31 @@ def _smart_gate(spec: _GateSpec, command: str, description: str, pattern_key: st
         # Unattended programmatic platforms (webhook/msgraph_webhook/ api_server): respect unattended_mode
         # config. Resolves instantly — never a pending approval nobody can answer (#37284, #87509).
         "approved": False,
-        "message": (f"BLOCKED by smart approval: {description}. The command was assessed as genuinely "
-                    f"dangerous. Do NOT retry.{_denial_breaker_addendum(session_key)}"),
+        "message": (
+            f"BLOCKED by smart approval: {description}. The command was assessed as genuinely "
+            f"dangerous. Do NOT retry.{_denial_breaker_addendum(session_key)}"
+        ),
         "smart_denied": True,
     }, True
 
 
-def _human_decision(spec: _GateSpec, *, command: str, description: str,
-                    pattern_key: str, pattern_keys: list[str], warnings: list[tuple],
-                    session_key: str, approval_callback, is_cli: bool, is_gateway: bool,
-                    is_ask: bool, smart: bool = False,
-                    permanent_capable: bool = True, pending_body=None) -> dict:
+def _human_decision(
+    spec: _GateSpec,
+    *,
+    command: str,
+    description: str,
+    pattern_key: str,
+    pattern_keys: list[str],
+    warnings: list[tuple],
+    session_key: str,
+    approval_callback,
+    is_cli: bool,
+    is_gateway: bool,
+    is_ask: bool,
+    smart: bool = False,
+    permanent_capable: bool = True,
+    pending_body=None,
+) -> dict:
     """Ask a human (after the optional guardian-LLM step) and turn the answer into the gate result.
 
     ``warnings`` are the ``(key, _, is_tirith)`` tuples :func:`_persist_choice` stores on
@@ -893,8 +1112,15 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
 
     smart_denied = False
     if smart:
-        result, smart_denied = _smart_gate(spec, command, description, pattern_key, pattern_keys,
-                                           session_key, human_present=is_cli or is_gateway or is_ask)
+        result, smart_denied = _smart_gate(
+            spec,
+            command,
+            description,
+            pattern_key,
+            pattern_keys,
+            session_key,
+            human_present=is_cli or is_gateway or is_ask,
+        )
         if result is not None:
             return result
     pending_body = pending_body() if pending_body else None
@@ -906,9 +1132,14 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
             breaker = _denial_breaker_addendum(session_key)
         deny_reason = fmt.pop("deny_reason", None)
         extra = {"deny_reason": deny_reason} if "reason" in fmt else {}
-        return _denied(template.format(description=description, breaker=breaker, **fmt),
-                       pattern_key=pattern_key, description=description,
-                       outcome=outcome, noun=spec.noun, **extra)
+        return _denied(
+            template.format(description=description, breaker=breaker, **fmt),
+            pattern_key=pattern_key,
+            description=description,
+            outcome=outcome,
+            noun=spec.noun,
+            **extra,
+        )
 
     def grant(choice: str) -> dict:
         # A smart-DENY owner override is always one operation, even if an older client returns "session" or "always".
@@ -920,11 +1151,18 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
 
     if spec.transport:
         attempt = _present_with_selected_transport(
-            command=command, description=description, pattern_key=pattern_key, pattern_keys=pattern_keys,
-            session_key=session_key, surface="gateway" if (is_gateway or is_ask) else "cli",
-            allow_session=not smart_denied, allow_permanent=allow_permanent,
+            command=command,
+            description=description,
+            pattern_key=pattern_key,
+            pattern_keys=pattern_keys,
+            session_key=session_key,
+            surface="gateway" if (is_gateway or is_ask) else "cli",
+            allow_session=not smart_denied,
+            allow_permanent=allow_permanent,
         )
-        choice, denied = _transport_choice(attempt, pattern_key=pattern_key, description=description)
+        choice, denied = _transport_choice(
+            attempt, pattern_key=pattern_key, description=description
+        )
         if denied is not None:
             return denied
         if choice is not None:
@@ -946,17 +1184,26 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
             # permanent scope. Session approval is safe for every non-Smart-DENY prompt —
             # including pure-tirith ones, where persistence already caps scope at session.
             data = {
-                "command": display_command, "pattern_key": pattern_key,
-                "pattern_keys": pattern_keys, "description": display_description,
+                "command": display_command,
+                "pattern_key": pattern_key,
+                "pattern_keys": pattern_keys,
+                "description": display_description,
                 "allow_permanent": permanent_capable and not smart_denied,
                 "allow_session": not smart_denied,
             }
             if smart_denied:
                 data["smart_denied"] = True
-            decision = _await_gateway_decision(session_key, notify_cb, data, surface="gateway")
+            decision = _await_gateway_decision(
+                session_key, notify_cb, data, surface="gateway"
+            )
             if decision.get("notify_failed"):
-                return _denied(spec.notify_failed, pattern_key=pattern_key,
-                               description=description, outcome="notify_failed", noun=spec.noun)
+                return _denied(
+                    spec.notify_failed,
+                    pattern_key=pattern_key,
+                    description=description,
+                    outcome="notify_failed",
+                    noun=spec.noun,
+                )
             # Consent contract: silence is NOT consent, and an explicit deny is a hard
             # halt — both produce a BLOCKED outcome. ``/deny <reason>`` free text is
             # relayed verbatim so the agent can adapt rather than only hearing "denied".
@@ -964,30 +1211,57 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
             if decision.get("cancelled"):
                 # The prompt was withdrawn (turn interrupted or ended) before anyone answered:
                 # still fail closed, but do not attribute a refusal to the user.
-                return deny(spec.gateway_refused, "cancelled",
-                            reason=f"approval was withdrawn before the user answered ({decision['cancelled']})",
-                            reason_addendum="", timeout_addendum="", deny_reason=None)
+                return deny(
+                    spec.gateway_refused,
+                    "cancelled",
+                    reason=f"approval was withdrawn before the user answered ({decision['cancelled']})",
+                    reason_addendum="",
+                    timeout_addendum="",
+                    deny_reason=None,
+                )
             if not decision["resolved"]:
-                return deny(spec.gateway_refused, "timeout", reason="timed out without user response",
-                            reason_addendum="", timeout_addendum=" Silence is not consent.",
-                            deny_reason=deny_reason)
+                return deny(
+                    spec.gateway_refused,
+                    "timeout",
+                    reason="timed out without user response",
+                    reason_addendum="",
+                    timeout_addendum=" Silence is not consent.",
+                    deny_reason=deny_reason,
+                )
             if choice is None or choice == "deny":
-                return deny(spec.gateway_refused, "denied", reason="denied by user",
-                            reason_addendum=(f' Reason given by the user: "{deny_reason}".' if deny_reason else ""),
-                            timeout_addendum="", deny_reason=deny_reason)
+                return deny(
+                    spec.gateway_refused,
+                    "denied",
+                    reason="denied by user",
+                    reason_addendum=(
+                        f' Reason given by the user: "{deny_reason}".'
+                        if deny_reason
+                        else ""
+                    ),
+                    timeout_addendum="",
+                    deny_reason=deny_reason,
+                )
             return grant(choice)
 
         # No gateway callback (cron, batch, or ask-mode leaked into an interactive CLI, historically via `import
         # gateway.run`): paint the local panel when possible instead of a pending_approval that makes the agent look
         # "auto-blocked".
         if not _should_fall_through_to_cli_approval(
-            is_cli=is_cli, approval_callback=approval_callback, notify_cb=notify_cb,
+            is_cli=is_cli,
+            approval_callback=approval_callback,
+            notify_cb=notify_cb,
         ):
             if not spec.pending_keys:
                 display_command, display_description = command, description
             return _pending_result(
-                spec, session_key, command=display_command, description=display_description, pattern_key=pattern_key,
-                pattern_keys=pattern_keys, body=pending_body, smart_denied=smart_denied,
+                spec,
+                session_key,
+                command=display_command,
+                description=display_description,
+                pattern_key=pattern_key,
+                pattern_keys=pattern_keys,
+                body=pending_body,
+                smart_denied=smart_denied,
             )
 
     # CLI interactive: single combined prompt, wrapped in the pre/post plugin hooks.
@@ -995,21 +1269,39 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
     if spec.redact_cli:
         prompt_command = redact_sensitive_text(command)
         prompt_description = redact_sensitive_text(description)
-    hook_kwargs = dict(command=prompt_command, description=prompt_description, pattern_key=pattern_key,
-                       pattern_keys=list(pattern_keys), session_key=session_key, surface="cli")
+    hook_kwargs = dict(
+        command=prompt_command,
+        description=prompt_description,
+        pattern_key=pattern_key,
+        pattern_keys=list(pattern_keys),
+        session_key=session_key,
+        surface="cli",
+    )
     approval_context._fire_approval_hook("pre_approval_request", **hook_kwargs)
-    choice = prompt_dangerous_approval(prompt_command, prompt_description, allow_permanent=allow_permanent,
-                                       smart_denied=smart_denied, approval_callback=approval_callback)
-    approval_context._fire_approval_hook("post_approval_response", **hook_kwargs, choice=choice)
+    choice = prompt_dangerous_approval(
+        prompt_command,
+        prompt_description,
+        allow_permanent=allow_permanent,
+        smart_denied=smart_denied,
+        approval_callback=approval_callback,
+    )
+    approval_context._fire_approval_hook(
+        "post_approval_response", **hook_kwargs, choice=choice
+    )
     if choice == "timeout":
         return deny(spec.cli_timeout, "timeout")
     if choice == "cancelled":
         # The prompt never reached a human (callback raised, no callback under prompt_toolkit, interrupted
         # read): fail closed, but do not attribute a refusal to the user (#22992).
-        return deny(spec.gateway_refused, "cancelled",
-                    reason="was not approved: the approval prompt could not be delivered or was not answered "
-                           f"({getattr(choice, 'cause', 'no answer')})",
-                    reason_addendum="", timeout_addendum=" Silence is not consent.", deny_reason=None)
+        return deny(
+            spec.gateway_refused,
+            "cancelled",
+            reason="was not approved: the approval prompt could not be delivered or was not answered "
+            f"({getattr(choice, 'cause', 'no answer')})",
+            reason_addendum="",
+            timeout_addendum=" Silence is not consent.",
+            deny_reason=None,
+        )
     if choice == "deny":
         # No _record_denial(): the breaker counts consecutive guardian LLM
         # DENY verdicts, not deliberate human denials.
@@ -1035,11 +1327,20 @@ def _presence(approval_callback=None) -> tuple:
 
 
 def _run_approval_gate(
-    *, pattern_key: str, description: str, display_target: str, approval_callback=None,
-    subject: str = "", noun: str = "flagged actions",
+    *,
+    pattern_key: str,
+    description: str,
+    display_target: str,
+    approval_callback=None,
+    subject: str = "",
+    noun: str = "flagged actions",
     advice: str = "Find an alternative approach that avoids this action.",
-    cron_deny_message: str = "", single_query_deny_message: str = "", unattended_deny_message: str = "",
-    autoapprove_log_prefix: str, fail_closed_when_no_human: bool = False, no_human_block_message: str = "",
+    cron_deny_message: str = "",
+    single_query_deny_message: str = "",
+    unattended_deny_message: str = "",
+    autoapprove_log_prefix: str,
+    fail_closed_when_no_human: bool = False,
+    no_human_block_message: str = "",
     pattern_keys: list[str] | None = None,
 ) -> dict:
     """Shared human-approval gate for a flagged action (tool call or write): decision core for
@@ -1069,7 +1370,8 @@ def _run_approval_gate(
         log_args = (autoapprove_log_prefix, pattern_key, description)
         # Every unattended context resolves instantly — never a pending approval nobody can answer.
         deny_messages = {
-            "single_query": single_query_deny_message, "cron": cron_deny_message,
+            "single_query": single_query_deny_message,
+            "cron": cron_deny_message,
             "unattended": unattended_deny_message,
         }
         for ctx in _unattended_contexts():
@@ -1080,35 +1382,62 @@ def _run_approval_gate(
                 message = deny_messages.get(ctx.name, "")
                 if not message and ctx.name == "unattended":
                     # Platform contexts keep the generic wording (historical shape).
-                    message = ctx.block_message(f"approval required ({description})", noun="flagged actions",
-                                                advice="Find an alternative approach that avoids this action.")
+                    message = ctx.block_message(
+                        f"approval required ({description})",
+                        noun="flagged actions",
+                        advice="Find an alternative approach that avoids this action.",
+                    )
                 elif not message:
                     message = ctx.block_message(subject, noun=noun, advice=advice)
-                return _blocked(message, pattern_key=pattern_key, description=description)
+                return _blocked(
+                    message, pattern_key=pattern_key, description=description
+                )
             if ctx.name == "single_query":
                 # Return here rather than fall through: the fail-closed branch would
                 # otherwise block what single_query_mode: approve just authorized.
-                logger.warning("%s (pattern: %s): %s — single-query auto-approve "
-                               "(approvals.single_query_mode: approve).", *log_args)
+                logger.warning(
+                    "%s (pattern: %s): %s — single-query auto-approve "
+                    "(approvals.single_query_mode: approve).",
+                    *log_args,
+                )
                 return _approved()
             break  # cron/unattended approve-mode: auto-approve below
         else:
             if fail_closed_when_no_human:
-                logger.warning("%s (pattern: %s): %s — no interactive user/gateway present; "
-                               "BLOCKED (fail-closed). Set HERMES_INTERACTIVE or "
-                               "HERMES_GATEWAY_SESSION to answer the prompt.", *log_args)
-                return _blocked(no_human_block_message or (
-                    f"BLOCKED: approval required ({description}) but no "
-                    "interactive user or gateway is present to approve it."),
-                    pattern_key=pattern_key, description=description)
-        logger.warning("%s (pattern: %s): %s — set HERMES_INTERACTIVE or "
-                       "HERMES_GATEWAY_SESSION to require approval.", *log_args)
+                logger.warning(
+                    "%s (pattern: %s): %s — no interactive user/gateway present; "
+                    "BLOCKED (fail-closed). Set HERMES_INTERACTIVE or "
+                    "HERMES_GATEWAY_SESSION to answer the prompt.",
+                    *log_args,
+                )
+                return _blocked(
+                    no_human_block_message
+                    or (
+                        f"BLOCKED: approval required ({description}) but no "
+                        "interactive user or gateway is present to approve it."
+                    ),
+                    pattern_key=pattern_key,
+                    description=description,
+                )
+        logger.warning(
+            "%s (pattern: %s): %s — set HERMES_INTERACTIVE or "
+            "HERMES_GATEWAY_SESSION to require approval.",
+            *log_args,
+        )
         return _approved()
 
     return _human_decision(
-        _ACTION_GATE, command=display_target, description=description, pattern_key=pattern_key,
-        pattern_keys=pattern_keys or [pattern_key], warnings=[(pattern_key, None, False)], session_key=session_key,
-        approval_callback=approval_callback, is_cli=is_cli, is_gateway=is_gateway, is_ask=is_ask,
+        _ACTION_GATE,
+        command=display_target,
+        description=description,
+        pattern_key=pattern_key,
+        pattern_keys=pattern_keys or [pattern_key],
+        warnings=[(pattern_key, None, False)],
+        session_key=session_key,
+        approval_callback=approval_callback,
+        is_cli=is_cli,
+        is_gateway=is_gateway,
+        is_ask=is_ask,
     )
 
 
@@ -1124,6 +1453,7 @@ def _should_skip_container_guards(env_type: str, has_host_access: bool = False) 
     # lookup — keeps the guards on rather than propagating out of the approval predicate.
     try:
         from agent.terminal_env_registry import provider_flag
+
         return bool(provider_flag(env_type, "skip_container_guards", False))
     except Exception:
         return False
@@ -1152,14 +1482,18 @@ def _floor_block(command: str, *, sudo_guard: bool = False) -> dict | None:
     if sudo_guard:
         is_sudo_guess, sudo_guess_desc = _check_sudo_stdin_guard(command)
         if is_sudo_guess:
-            logger.warning("Sudo stdin guard block: %s (command: %s)", sudo_guess_desc, command[:200])
+            logger.warning(
+                "Sudo stdin guard block: %s (command: %s)",
+                sudo_guess_desc,
+                command[:200],
+            )
             return _sudo_stdin_block_result(sudo_guess_desc)
     return _user_deny_block(command)
 
 
-def check_dangerous_command(command: str, env_type: str,
-                            approval_callback=None,
-                            has_host_access: bool = False) -> dict:
+def check_dangerous_command(
+    command: str, env_type: str, approval_callback=None, has_host_access: bool = False
+) -> dict:
     """Detect a dangerous command and handle approval (pattern layer only). ``has_host_access``:
     a Docker sandbox that bind-mounts host paths must not skip approval.
     Returns ``{"approved": True/False, "message": str or None, ...}``."""
@@ -1178,15 +1512,21 @@ def check_dangerous_command(command: str, env_type: str,
         return _approved()
     keys, description = pending
     return _run_approval_gate(
-        pattern_key=keys[0], pattern_keys=keys, description=description, display_target=command,
+        pattern_key=keys[0],
+        pattern_keys=keys,
+        description=description,
+        display_target=command,
         approval_callback=approval_callback,
-        subject=f"Command flagged as dangerous ({description})", noun="dangerous commands",
+        subject=f"Command flagged as dangerous ({description})",
+        noun="dangerous commands",
         advice="Find an alternative approach that avoids this command.",
         autoapprove_log_prefix="AUTO-APPROVED dangerous command in non-interactive non-gateway context",
     )
 
 
-def request_tool_approval(tool_name: str, reason: str, *, rule_key: str = "", approval_callback=None) -> dict:
+def request_tool_approval(
+    tool_name: str, reason: str, *, rule_key: str = "", approval_callback=None
+) -> dict:
     """Escalate an arbitrary tool call to the human-approval gate.
 
     Entry point for a plugin ``pre_tool_call`` hook returning ``{"action": "approve", ...}``:
@@ -1204,23 +1544,33 @@ def request_tool_approval(tool_name: str, reason: str, *, rule_key: str = "", ap
     return _run_approval_gate(
         # Namespaced so plugin-rule approvals share the allowlist machinery without ever colliding with a real
         # command pattern key; the display target is a synthetic label for the display/allowlist layer.
-        pattern_key=f"plugin_rule:{rule_key}", description=description,
-        display_target=f"<{tool_name}> (plugin approval rule)", approval_callback=approval_callback,
-        subject=subject, advice="Find an alternative approach.",
+        pattern_key=f"plugin_rule:{rule_key}",
+        description=description,
+        display_target=f"<{tool_name}> (plugin approval rule)",
+        approval_callback=approval_callback,
+        subject=subject,
+        advice="Find an alternative approach.",
         autoapprove_log_prefix=f"plugin-escalated tool call '{tool_name}' in non-interactive non-gateway context",
         fail_closed_when_no_human=True,
-        no_human_block_message=(f"BLOCKED: {subject} but no interactive user or gateway is present "
-                                "to approve it. A plugin flagged this action for human confirmation."),
+        no_human_block_message=(
+            f"BLOCKED: {subject} but no interactive user or gateway is present "
+            "to approve it. A plugin flagged this action for human confirmation."
+        ),
     )
 
 
 # --- Combined pre-exec guard (tirith + dangerous command detection) -------------------------------------------------
 
+
 def _format_tirith_description(tirith_result: dict) -> str:
     """Human-readable severity/title/description summary of tirith findings."""
     parts = []
     for f in tirith_result.get("findings") or []:
-        severity, title, desc = f.get("severity", ""), f.get("title", ""), f.get("description", "")
+        severity, title, desc = (
+            f.get("severity", ""),
+            f.get("title", ""),
+            f.get("description", ""),
+        )
         if title:
             text = f"{title}: {desc}" if desc else title
             parts.append(f"[{severity}] {text}" if severity else text)
@@ -1236,28 +1586,42 @@ def _tirith_scan(command: str) -> dict:
     through the normal approval flow (#20733)."""
     try:
         from tools.tirith_security import check_command_security
+
         return check_command_security(command)
     except ImportError:
-        from tools.tirith_config import TirithConfigurationError, configuration_error_result
+        from tools.tirith_config import (
+            TirithConfigurationError,
+            configuration_error_result,
+        )
+
         try:
             fail_open = _tirith_fail_open()
         except TirithConfigurationError:
             return configuration_error_result()
         if fail_open:
             return {"action": "allow", "findings": [], "summary": ""}
-        return {"action": "warn", "summary": "Tirith unavailable (fail-closed)", "findings": [{
-            "rule_id": "tirith-import-error", "severity": "HIGH",
-            "title": "Tirith security module unavailable",
-            "description": ("The Tirith security scanner could not be imported. "
-                            "Because security.tirith_fail_open is false, this "
-                            "command cannot be silently allowed. Approve only if "
-                            "you have verified the command is safe."),
-        }]}
+        return {
+            "action": "warn",
+            "summary": "Tirith unavailable (fail-closed)",
+            "findings": [
+                {
+                    "rule_id": "tirith-import-error",
+                    "severity": "HIGH",
+                    "title": "Tirith security module unavailable",
+                    "description": (
+                        "The Tirith security scanner could not be imported. "
+                        "Because security.tirith_fail_open is false, this "
+                        "command cannot be silently allowed. Approve only if "
+                        "you have verified the command is safe."
+                    ),
+                }
+            ],
+        }
 
 
-def check_all_command_guards(command: str, env_type: str,
-                             approval_callback=None,
-                             has_host_access: bool = False) -> dict:
+def check_all_command_guards(
+    command: str, env_type: str, approval_callback=None, has_host_access: bool = False
+) -> dict:
     """Run all pre-exec security checks and return a single approval decision. Tirith and
     dangerous-command findings are presented as ONE combined approval request, so a gateway
     force=True replay cannot bypass one check when only the other was shown to the user.
@@ -1270,6 +1634,7 @@ def check_all_command_guards(command: str, env_type: str,
         return blocked
 
     from agent.terminal_approval_batch import consume_prepared_guard
+
     prepared = consume_prepared_guard(command, env_type, has_host_access)
     if prepared is not None:
         return prepared
@@ -1297,14 +1662,21 @@ def check_all_command_guards(command: str, env_type: str,
     tirith_result = _tirith_scan(command)
     # A missing policy cannot be approved or cached as an ordinary scan finding.
     if tirith_result.get("configuration_error"):
-        return {"approved": False, "message": tirith_result["summary"],
-                "failure_class": "configuration_error"}
+        return {
+            "approved": False,
+            "message": tirith_result["summary"],
+            "failure_class": "configuration_error",
+        }
     if tirith_result["action"] in {"block", "warn"}:
         findings = tirith_result.get("findings") or []
         rule_id = findings[0].get("rule_id", "unknown") if findings else "unknown"
         tirith_key = f"tirith:{rule_id}"
         if not is_approved(session_key, tirith_key):
-            warnings.append((tirith_key, _format_tirith_description(tirith_result), True))
+            warnings.append((
+                tirith_key,
+                _format_tirith_description(tirith_result),
+                True,
+            ))
     # Every content-level rule still needing consent, not just the first match: an approved
     # pipe-to-shell key must not wave through the credential upload in the same command
     # (upstream 8f6bb36594). Overlapping verb rules keep the first key only.
@@ -1325,10 +1697,18 @@ def check_all_command_guards(command: str, env_type: str,
     # hides Always; mixed prompts offer it (the pattern key persists, tirith downgrades to session — see
     # _persist_choice).
     return _human_decision(
-        _COMMAND_GATE, command=command, description=combined_desc,
-        pattern_key=primary_key, pattern_keys=all_keys, warnings=warnings,
-        session_key=session_key, approval_callback=approval_callback,
-        is_cli=is_cli, is_gateway=is_gateway, is_ask=is_ask, smart=approval_mode == "smart",
+        _COMMAND_GATE,
+        command=command,
+        description=combined_desc,
+        pattern_key=primary_key,
+        pattern_keys=all_keys,
+        warnings=warnings,
+        session_key=session_key,
+        approval_callback=approval_callback,
+        is_cli=is_cli,
+        is_gateway=is_gateway,
+        is_ask=is_ask,
+        smart=approval_mode == "smart",
         permanent_capable=any(not is_t for _, _, is_t in warnings),
     )
 
@@ -1339,7 +1719,9 @@ _EXECUTE_CODE_DESCRIPTION = (
 )
 
 
-def check_execute_code_guard(code: str, env_type: str, has_host_access: bool = False) -> dict:
+def check_execute_code_guard(
+    code: str, env_type: str, has_host_access: bool = False
+) -> dict:
     """Approve an execute_code script before its child process is spawned.
 
     The script can call ``subprocess``/``os.system``/``ctypes`` directly, none of which pass
@@ -1374,8 +1756,12 @@ def check_execute_code_guard(code: str, env_type: str, has_host_access: bool = F
         if ctx.mode() == "deny":
             return _denied(
                 "BLOCKED: execute_code runs arbitrary local Python (including "
-                "subprocess calls that bypass shell-string approval checks). " + ctx.exec_tail,
-                pattern_key=pattern_key, description=description, outcome="blocked", noun="code",
+                "subprocess calls that bypass shell-string approval checks). "
+                + ctx.exec_tail,
+                pattern_key=pattern_key,
+                description=description,
+                outcome="blocked",
+                noun="code",
             )
         return _approved()
 
@@ -1400,12 +1786,23 @@ def check_execute_code_guard(code: str, env_type: str, has_host_access: bool = F
     # run independently. The gateway renders the pending payload to Discord/Slack, so the script body is redacted for
     # display; the raw code is what gets assessed and run.
     from agent.redact import redact_sensitive_text
+
     return _human_decision(
-        _EXECUTE_CODE_GATE, command=command, description=description, pattern_key=pattern_key,
-        pattern_keys=[pattern_key], warnings=[(pattern_key, None, False)], session_key=session_key,
-        approval_callback=approval_callback, is_cli=is_cli, is_gateway=is_gateway, is_ask=is_ask,
+        _EXECUTE_CODE_GATE,
+        command=command,
+        description=description,
+        pattern_key=pattern_key,
+        pattern_keys=[pattern_key],
+        warnings=[(pattern_key, None, False)],
+        session_key=session_key,
+        approval_callback=approval_callback,
+        is_cli=is_cli,
+        is_gateway=is_gateway,
+        is_ask=is_ask,
         smart=approval_mode == "smart",
-        pending_body=lambda: f"**Code:**\n```python\n{redact_sensitive_text(code)}\n```",
+        pending_body=lambda: (
+            f"**Code:**\n```python\n{redact_sensitive_text(code)}\n```"
+        ),
     )
 
 
@@ -1431,24 +1828,48 @@ import uuid  # noqa: F401,E402
 
 
 _PLUGIN_COMPAT_LAZY = {
-    'DANGEROUS_PATTERNS': ('tools.approval_detection', 'DANGEROUS_PATTERNS'),
-    'DANGEROUS_PATTERNS_COMPILED': ('tools.approval_detection', 'DANGEROUS_PATTERNS_COMPILED'),
-    'HARDLINE_PATTERNS': ('tools.approval_detection', 'HARDLINE_PATTERNS'),
-    'HARDLINE_PATTERNS_COMPILED': ('tools.approval_detection', 'HARDLINE_PATTERNS_COMPILED'),
-    'HUMAN_WAIT_MARGIN_S': ('tools.approval_human_wait', 'HUMAN_WAIT_MARGIN_S'),
-    'cfg_get': ('hermes_cli.config', 'cfg_get'),
-    'get_plugin_manager': ('tools.approval_prompt', 'get_plugin_manager'),
-    'human_wait_ceiling': ('tools.approval_human_wait', 'human_wait_ceiling'),
-    'human_wait_seconds': ('tools.approval_human_wait', 'human_wait_seconds'),
-    'human_wait_window': ('tools.approval_human_wait', 'human_wait_window'),
-    'is_interrupted': ('tools.interrupt', 'is_interrupted'),
-    'request_elicitation_consent': ('tools.approval_prompt', 'request_elicitation_consent'),
-    'reset_current_observability_context': ('tools.approval_context', 'reset_current_observability_context'),
-    'reset_current_session_key': ('tools.approval_context', 'reset_current_session_key'),
-    'reset_hermes_interactive_context': ('tools.approval_context', 'reset_hermes_interactive_context'),
-    'set_current_observability_context': ('tools.approval_context', 'set_current_observability_context'),
-    'set_current_session_key': ('tools.approval_context', 'set_current_session_key'),
-    'set_hermes_interactive_context': ('tools.approval_context', 'set_hermes_interactive_context'),
+    "DANGEROUS_PATTERNS": ("tools.approval_detection", "DANGEROUS_PATTERNS"),
+    "DANGEROUS_PATTERNS_COMPILED": (
+        "tools.approval_detection",
+        "DANGEROUS_PATTERNS_COMPILED",
+    ),
+    "HARDLINE_PATTERNS": ("tools.approval_detection", "HARDLINE_PATTERNS"),
+    "HARDLINE_PATTERNS_COMPILED": (
+        "tools.approval_detection",
+        "HARDLINE_PATTERNS_COMPILED",
+    ),
+    "HUMAN_WAIT_MARGIN_S": ("tools.approval_human_wait", "HUMAN_WAIT_MARGIN_S"),
+    "cfg_get": ("hermes_cli.config", "cfg_get"),
+    "get_plugin_manager": ("tools.approval_prompt", "get_plugin_manager"),
+    "human_wait_ceiling": ("tools.approval_human_wait", "human_wait_ceiling"),
+    "human_wait_seconds": ("tools.approval_human_wait", "human_wait_seconds"),
+    "human_wait_window": ("tools.approval_human_wait", "human_wait_window"),
+    "is_interrupted": ("tools.interrupt", "is_interrupted"),
+    "request_elicitation_consent": (
+        "tools.approval_prompt",
+        "request_elicitation_consent",
+    ),
+    "reset_current_observability_context": (
+        "tools.approval_context",
+        "reset_current_observability_context",
+    ),
+    "reset_current_session_key": (
+        "tools.approval_context",
+        "reset_current_session_key",
+    ),
+    "reset_hermes_interactive_context": (
+        "tools.approval_context",
+        "reset_hermes_interactive_context",
+    ),
+    "set_current_observability_context": (
+        "tools.approval_context",
+        "set_current_observability_context",
+    ),
+    "set_current_session_key": ("tools.approval_context", "set_current_session_key"),
+    "set_hermes_interactive_context": (
+        "tools.approval_context",
+        "set_hermes_interactive_context",
+    ),
 }
 
 
@@ -1458,6 +1879,9 @@ def __getattr__(name):  # PEP 562 — lazy so no import cycles
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     import importlib
     from hermes_cli.plugin_compat import warn_once
+
     warn_once(__name__, name, *target)
     return getattr(importlib.import_module(target[0]), target[1])
+
+
 # ---- END PLUGIN-COMPAT ----
