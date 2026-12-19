@@ -73,13 +73,24 @@ def _own_lineage() -> set[int]:
     return pids
 
 
+def _entry_gone(path: str, root: str) -> bool:
+    """Whether the top-level entry of *root* that holds *path* no longer exists. A deleted cwd
+    inside a live entry belongs to that entry's owner (a job may remove its own working dir;
+    the shared pytest root holds concurrent runs), so only a whole removed entry orphans it."""
+    top = os.path.relpath(path, root).split(os.sep, 1)[0]
+    return top != os.curdir and not os.path.lexists(os.path.join(root, top))
+
+
 def reap_processes_rooted_in(scratch_root: Path, doomed: list[Path]) -> int:
     """TERM (then KILL) same-user processes whose cwd is inside an entry about to be
-    pruned, or is a path under *scratch_root* that no longer exists. Returns the count.
+    pruned, or is a path whose whole top-level entry under *scratch_root* is already gone.
+    Returns the count.
 
     Only the cwd is consulted: a process merely holding a file open inside scratch (an
-    editor, a log tail) is not ours to kill, but one *living* in a directory we are
-    about to delete, or in one already gone, has nothing left to run for.
+    editor, a log tail) is not ours to kill, but one *living* in a directory we are about
+    to delete, or in a tree already removed, has nothing left to run for. A job that
+    deleted its own cwd inside a LIVE entry is that entry's own business, not an orphan:
+    reaping it would kill concurrent work under a shared root.
     """
     import psutil
 
@@ -103,7 +114,8 @@ def reap_processes_rooted_in(scratch_root: Path, doomed: list[Path]) -> int:
         cwd_path = cwd[: -len(" (deleted)")] if deleted else cwd
         if not _under(cwd_path, root):
             continue
-        if deleted or not os.path.exists(cwd_path) or any(_under(cwd_path, t) for t in targets):
+        gone = deleted or not os.path.exists(cwd_path)
+        if (gone and _entry_gone(cwd_path, root)) or any(_under(cwd_path, t) for t in targets):
             victims.append(proc)
     if not victims:
         return 0
