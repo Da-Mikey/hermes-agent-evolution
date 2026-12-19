@@ -155,7 +155,22 @@ _DOMAIN_TEMPLATES = {
     "alarm_control_panel": "[Home Assistant] {name}: alarm state changed from '{old}' to '{new}'",
 }
 _DEFAULT_TEMPLATE = "[Home Assistant] {name} ({entity_id}): changed from '{old}' to '{new}'"
-_TRIGGERED = ("cleared", "triggered")  # binary_sensor wording, indexed by ``state == "on"``
+_BINARY_SENSOR_ON = "triggered"
+_BINARY_SENSOR_OFF = "cleared"
+
+
+def _binary_sensor_word(state: str) -> str:
+    """on/off keep the trigger wording; a non-boolean state is named as itself.
+
+    Collapsing every non-``on`` value to "cleared" made an appliance dropping
+    off the network (``off -> unavailable -> off``) read as two identical
+    "cleared (was cleared)" events, which carry no information.
+    """
+    if state == "on":
+        return _BINARY_SENSOR_ON
+    if state == "off":
+        return _BINARY_SENSOR_OFF
+    return state
 
 
 def _connect_error_detail(exc: BaseException) -> str:
@@ -395,7 +410,7 @@ class HomeAssistantAdapter(BasePlatformAdapter):
             name=attrs.get("friendly_name", entity_id), entity_id=entity_id, old=old_val, new=new_val,
             temp=attrs.get("current_temperature", "?"), target=attrs.get("temperature", "?"),
             unit=attrs.get("unit_of_measurement", ""), on_off="on" if new_val == "on" else "off",
-            new_trig=_TRIGGERED[new_val == "on"], old_trig=_TRIGGERED[old_val == "on"])
+            new_trig=_binary_sensor_word(new_val), old_trig=_binary_sensor_word(old_val))
 
     # -- Outbound messaging -------------------------------------------------
 
