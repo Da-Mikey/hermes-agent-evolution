@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Optional
 
 from gateway.relay.auth import make_upgrade_token
+from hermes_cli.urllib_security import open_credentialed_url
 
 logger = logging.getLogger(__name__)
 
@@ -100,7 +101,7 @@ class RelayMediaClient:
         def _post() -> Optional[str]:
             req = urllib.request.Request(url, data=data, headers=headers, method="POST")
             try:
-                with urllib.request.urlopen(req, timeout=_REQUEST_TIMEOUT_S) as resp:
+                with open_credentialed_url(req, timeout=_REQUEST_TIMEOUT_S) as resp:
                     media_id = json.loads(resp.read().decode("utf-8")).get("id")
                     return f"{self._base_url}/relay/media/{media_id}" if media_id else None
             except (urllib.error.URLError, ValueError, OSError) as exc:
@@ -127,7 +128,7 @@ class RelayMediaClient:
         def _get() -> Optional[str]:
             req = urllib.request.Request(url, headers=headers)
             try:
-                with urllib.request.urlopen(req, timeout=_REQUEST_TIMEOUT_S) as resp:
+                with open_credentialed_url(req, timeout=_REQUEST_TIMEOUT_S) as resp:
                     if int(resp.headers.get("Content-Length") or 0) > MEDIA_MAX_BYTES:
                         logger.warning("relay media download too large: %s", url)
                         return None
