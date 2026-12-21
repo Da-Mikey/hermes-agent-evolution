@@ -268,6 +268,21 @@ def save_ledger_entry(
         )
 
 
+def delete_ledger_entry(idempotency_key: str) -> bool:
+    """Delete one ledger row. Returns True when a row was removed.
+
+    #613 — used to release an unknown-effect hold after the user confirms a
+    re-run of that intent. Deleting the row is what makes the release survive
+    a restart: a leftover row would re-hydrate as unresolved all over again.
+    """
+    with _transaction() as conn:
+        cur = conn.execute(
+            "DELETE FROM idempotency_ledger WHERE idempotency_key = ?",
+            (idempotency_key,),
+        )
+        return cur.rowcount > 0
+
+
 def clear_ledger() -> None:
     with _transaction() as conn:
         conn.execute("DELETE FROM idempotency_ledger")

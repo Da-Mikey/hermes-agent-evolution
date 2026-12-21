@@ -2565,11 +2565,21 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
             # bookkeeping.
             try:
                 from tools.tool_call_log import replay_or_fork
+
                 _replay = replay_or_fork(function_name, next_args)
                 if _replay is not None:
                     return _replay
-            except Exception:
-                pass
+            except Exception as exc:
+                # #613 — still fail-open (never block a tool on log
+                # bookkeeping) but no longer silent: a replay check that could
+                # not run is a gap in the duplicate-effect guard.
+                logger.warning(
+                    "tool_call_log: replay check failed for %r (%s: %s) — "
+                    "executing normally",
+                    function_name,
+                    type(exc).__name__,
+                    exc,
+                )
             # #2236 — record non-atomic tool calls in the live dispatch path.
             # #568 — the write is delegated to record_dispatch, which logs a
             # failure instead of swallowing it: a bare ``except: pass`` here

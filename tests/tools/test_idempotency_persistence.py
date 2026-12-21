@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 
 import pytest
+from unittest.mock import patch
 
 from tools import approval as approval_mod
 from tools.tool_call_log import ToolCallLog, replay_or_fork
@@ -67,7 +68,12 @@ def test_ledger_survives_a_real_process_restart() -> None:
     )
     assert proc.returncode == 0, proc.stderr
 
-    out = replay_or_fork("agentmail__send_message", SEND_ARGS)
+    # A fresh log, not the module singleton: the singleton is hydrated once per
+    # process, so a row written by another process after it was built is
+    # invisible to it. Patching get_default_log keeps this test independent of
+    # collection order.
+    with patch("tools.tool_call_log.get_default_log", return_value=_fresh_log()):
+        out = replay_or_fork("agentmail__send_message", SEND_ARGS)
     assert out is not None, "a recorded, observed call must replay after a restart"
     payload = json.loads(out)
     assert payload["replayed"] is True

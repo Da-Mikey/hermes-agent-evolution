@@ -391,3 +391,95 @@ class TestDispatchIntegration:
             )
 
         assert fake_log.all_entries() == []
+
+
+# ── unknown-effect hold (#613) ───────────────────────────────────────────
+
+
+def _hydrated_log(tool_name: str, args: dict, result_digest=None):
+    """A log hydrated with one row recorded by an earlier process."""
+    key = infer_idempotency_key(tool_name, args)
+    row = {
+        "idempotency_key": key,
+        "tool_name": tool_name,
+        "arguments_json": json.dumps(args),
+        "result_digest": result_digest,
+        "recorded_at": "2026-12-20T22:00:00+00:00",
+    }
+    with patch("tools.idempotency_store.load_ledger_entries", return_value=[row]):
+        return ToolCallLog(persist=True), key
+
+
+class TestUnknownEffectHold:
+    """#613 — a dispatch from an earlier process with no observed result."""
+
+    ARGS = {"to": "a@b.com", "subject": "hi"}
+
+    def test_prior_process_unresolved_returns_uncertain_marker(self) -> None:
+        log, key = _hydrated_log("agentmail__send_message", self.ARGS)
+        with patch("tools.tool_call_log.get_default_log", return_value=log):
+            out = replay_or_fork("agentmail__send_message", dict(self.ARGS))
+        assert out is not None
+        payload = json.loads(out)
+        assert payload["outcome_uncertain"] is True
+        assert payload["requires_decision"] is True
+        assert payload["executed"] is False
+        assert payload["replayed"] is False
+        assert payload["idempotency_key"] == key
+
+    def test_prior_process_with_observed_result_still_replays(self) -> None:
+        log, _ = _hydrated_log(
+            "agentmail__send_message", self.ARGS, result_digest="abc123"
+        )
+        with patch("tools.tool_call_log.get_default_log", return_value=log):
+            out = replay_or_fork("agentmail__send_message", dict(self.ARGS))
+        assert json.loads(out)["replayed"] is True
+
+    def test_same_process_record_still_forks(self) -> None:
+        log = ToolCallLog(persist=False)
+        log.record("agentmail__send_message", dict(self.ARGS))
+        key = infer_idempotency_key("agentmail__send_message", self.ARGS)
+        assert log.from_prior_process(key) is False
+        with patch("tools.tool_call_log.get_default_log", return_value=log):
+            assert replay_or_fork("agentmail__send_message", dict(self.ARGS)) is None
+
+    def test_resolve_releases_the_hold(self) -> None:
+        log, key = _hydrated_log("agentmail__send_message", self.ARGS)
+        with patch(
+            "tools.idempotency_store.delete_ledger_entry", return_value=True
+        ) as dele:
+            assert log.resolve_unknown_effect(key) is True
+        dele.assert_called_once_with(key)
+        with patch("tools.tool_call_log.get_default_log", return_value=log):
+            assert replay_or_fork("agentmail__send_message", dict(self.ARGS)) is None
+
+    def test_resolve_unknown_key_reports_not_released(self) -> None:
+        log, _ = _hydrated_log("agentmail__send_message", self.ARGS)
+        with patch("tools.idempotency_store.delete_ledger_entry", return_value=False):
+            assert log.resolve_unknown_effect("nope:0000000000000000") is False
+
+    def test_unresolved_prior_intents_lists_the_hold(self) -> None:
+        log, key = _hydrated_log("agentmail__send_message", self.ARGS)
+        entries = log.unresolved_prior_intents()
+        assert [e.idempotency_key for e in entries] == [key]
+
+    def test_cli_resolve(self, capsys) -> None:
+        from tools.tool_call_log import _main
+
+        log, key = _hydrated_log("agentmail__send_message", self.ARGS)
+        with (
+            patch("tools.tool_call_log.get_default_log", return_value=log),
+            patch("tools.idempotency_store.delete_ledger_entry", return_value=True),
+        ):
+            assert _main(["--resolve", key]) == 0
+        assert "released" in capsys.readouterr().out
+
+    def test_cli_list_unknown(self, capsys) -> None:
+        from tools.tool_call_log import _main
+
+        log, key = _hydrated_log("agentmail__send_message", self.ARGS)
+        with patch("tools.tool_call_log.get_default_log", return_value=log):
+            assert _main(["--list-unknown"]) == 0
+        out = capsys.readouterr().out
+        assert key in out
+        assert "agentmail__send_message" in out

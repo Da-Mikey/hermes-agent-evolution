@@ -314,6 +314,12 @@ class ToolCallLog:
         # #568 — a write that failed is itself a fact worth keeping. Kept apart
         # from _entries so a failure can never be mistaken for a recorded call.
         self._failures: List[Dict[str, Any]] = []
+        # #613 — keys hydrated from the durable store. A row this process did
+        # NOT record belongs to an earlier process, so an entry in here with
+        # result_digest None is a dispatch whose outcome was never observed in
+        # the process that ran it (crash, kill, restore) — unknown external
+        # effect, not a same-session retry. See :func:`replay_or_fork`.
+        self._hydrated_keys: set[str] = set()
         self._persist = persist
         if persist:
             self._load_persisted()
@@ -339,6 +345,7 @@ class ToolCallLog:
             except (TypeError, ValueError):
                 arguments = {}
             key = row["idempotency_key"]
+            self._hydrated_keys.add(key)
             self._entries[key] = LoggedToolCall(
                 tool_name=row["tool_name"],
                 arguments=arguments,
@@ -459,6 +466,44 @@ class ToolCallLog:
         with self._lock:
             return list(self._failures)
 
+    def from_prior_process(self, idempotency_key: str) -> bool:
+        """True when this entry was hydrated from the store, not recorded here.
+
+        An entry from an earlier process whose ``result_digest`` is still None
+        is an unresolved dispatch: the call was recorded at dispatch time and
+        the process that issued it never came back with a result. (#613)
+        """
+        with self._lock:
+            return idempotency_key in self._hydrated_keys
+
+    def resolve_unknown_effect(self, idempotency_key: str) -> bool:
+        """Release the unknown-effect hold on one intent after a human decision.
+
+        Drops the entry from this process and, when persisting, deletes the
+        ledger row so the hold does not come back on the next restart. The
+        next identical call is then free to execute (fork). Returns True when
+        a prior-process entry was actually released. (#613)
+        """
+        with self._lock:
+            had = idempotency_key in self._hydrated_keys
+            self._entries.pop(idempotency_key, None)
+            self._hydrated_keys.discard(idempotency_key)
+        if self._persist:
+            from tools import idempotency_store
+
+            idempotency_store.delete_ledger_entry(idempotency_key)
+        return had
+
+    def unresolved_prior_intents(self) -> List[LoggedToolCall]:
+        """Prior-process dispatches whose outcome was never observed. (#613)"""
+        with self._lock:
+            keys = set(self._hydrated_keys)
+            return [
+                entry
+                for key, entry in self._entries.items()
+                if key in keys and entry.result_digest is None
+            ]
+
     def clear(self) -> None:
         """Drop every entry — memory and, when persisted, the stored ledger.
 
@@ -469,6 +514,7 @@ class ToolCallLog:
         with self._lock:
             self._entries.clear()
             self._failures.clear()
+            self._hydrated_keys.clear()
         if self._persist:
             from tools import idempotency_store
 
@@ -496,6 +542,11 @@ def replay_or_fork(tool_name: str, arguments: Dict[str, Any]) -> Optional[str]:
     **execute normally** (fork). Read-only / atomic tools always return
     ``None`` — replaying them is harmless and they are never logged.
 
+    A third outcome exists (#613): when the same intent was dispatched by an
+    earlier process and no result was ever observed, replay_or_fork returns an
+    ``outcome_uncertain`` marker — nothing executes until the user decides
+    (see :meth:`ToolCallLog.resolve_unknown_effect`).
+
     Slice B (#2237): after a checkpoint-restore, a previously-succeeded
     non-atomic call must NOT be re-executed (that would duplicate a real-world
     side effect — a second email, a double charge). This consults the
@@ -508,8 +559,6 @@ def replay_or_fork(tool_name: str, arguments: Dict[str, Any]) -> Optional[str]:
     log = get_default_log()
     existing = log.lookup(tool_name, arguments)
     # Only replay calls whose result was actually observed (result_digest set).
-    # A call that was recorded but never completed (digest None) is treated as
-    # not-yet-succeeded and allowed to execute (fork).
     if existing is not None and existing.result_digest is not None:
         return json.dumps(
             {
@@ -522,6 +571,39 @@ def replay_or_fork(tool_name: str, arguments: Dict[str, Any]) -> Optional[str]:
                     "semantic intent (see idempotency_key). Replaying the prior "
                     "result instead of re-executing to avoid a duplicate "
                     "real-world side effect."
+                ),
+            },
+            ensure_ascii=False,
+        )
+    # #613 — a call recorded by an EARLIER process whose result was never
+    # observed (digest None) is an unknown external effect, not a fresh
+    # intent: re-executing it could duplicate a real-world side effect. Hold
+    # it for an explicit decision instead of forking.
+    #
+    # The hold is deliberately narrow. An entry recorded by THIS process with
+    # digest None is a same-session repeat — the dispatch path records the
+    # intent before running the tool and does not write the digest back
+    # (#573), so a record-in-process can never be read as "unknown". Those
+    # still fork; blocking them would stop every repeated command.
+    if existing is not None and log.from_prior_process(existing.idempotency_key):
+        return json.dumps(
+            {
+                "success": False,
+                "executed": False,
+                "replayed": False,
+                "outcome_uncertain": True,
+                "requires_decision": True,
+                "tool": tool_name,
+                "idempotency_key": existing.idempotency_key,
+                "error": (
+                    "An identical non-atomic call was dispatched by an earlier "
+                    "process and its outcome was never recorded. Nothing ran "
+                    "now: re-executing it could duplicate a real-world side "
+                    "effect. Ask the user whether to run it again; if they "
+                    "confirm, release the hold for this key with "
+                    "`python3 -m tools.tool_call_log --resolve "
+                    f"{existing.idempotency_key}` (run from the hermes-agent "
+                    "source tree) and re-issue the call."
                 ),
             },
             ensure_ascii=False,
@@ -592,3 +674,47 @@ def record_dispatch(tool_name: str, arguments: Dict[str, Any]) -> bool:
     except Exception as exc:
         record_failure(tool_name, arguments, exc)
         return False
+
+
+# ── CLI: release an unknown-effect hold (#613) ───────────────────────────
+
+
+def _main(argv: Optional[List[str]] = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="python3 -m tools.tool_call_log",
+        description=(
+            "List non-atomic calls an earlier process dispatched without ever "
+            "recording an outcome, or release the hold on one of them after "
+            "the user has confirmed it may run again."
+        ),
+    )
+    parser.add_argument(
+        "--list-unknown",
+        action="store_true",
+        help="list prior-process dispatches whose outcome was never observed",
+    )
+    parser.add_argument(
+        "--resolve",
+        metavar="IDEMPOTENCY_KEY",
+        help="release the unknown-effect hold on this key so it may run again",
+    )
+    args = parser.parse_args(argv)
+    if args.resolve:
+        released = get_default_log().resolve_unknown_effect(args.resolve)
+        if released:
+            print(f"released {args.resolve}")
+            return 0
+        print(f"no unresolved prior-process entry for {args.resolve}")
+        return 1
+    entries = get_default_log().unresolved_prior_intents()
+    for entry in entries:
+        print(f"{entry.idempotency_key}\t{entry.tool_name}\t{entry.recorded_at}")
+    if not entries:
+        print("no unresolved prior-process dispatches")
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(_main())
