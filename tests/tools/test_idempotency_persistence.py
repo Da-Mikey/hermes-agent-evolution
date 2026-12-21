@@ -233,3 +233,75 @@ def test_restart_replay_within_the_bound(monkeypatch) -> None:
     assert entry.result_digest is not None
     assert entry.arguments["body"] != big["body"]  # a preview, not the payload
     assert len(idempotency_store.load_ledger_entries()) <= 4
+
+
+# ── #567 follow-ups: keys bounded, approvals pruned, clear/approve race ──
+
+
+def test_preview_bounds_dict_keys() -> None:
+    """A huge dict KEY is redacted and capped like a value — the payload was
+    only bounded on the value side before."""
+    from tools import idempotency_store
+
+    huge_key = "k" * 50_000
+    preview = idempotency_store.preview_arguments_json(json.dumps({huge_key: "v"}))
+
+    assert len(preview) < 3_000
+    assert huge_key not in preview
+    assert "chars]" in preview
+    parsed = json.loads(preview)
+    assert len(parsed) == 1
+    assert list(parsed.values()) == ["v"]
+
+
+def test_preview_keeps_long_keys_sharing_a_prefix_distinct() -> None:
+    """Truncating two long keys to the same prefix must not silently drop one."""
+    from tools import idempotency_store
+
+    prefix = "p" * 600
+    preview = idempotency_store.preview_arguments_json(
+        json.dumps({prefix + "-one": 1, prefix + "-two": 2})
+    )
+
+    parsed = json.loads(preview)
+    assert sorted(parsed.values()) == [1, 2]
+
+
+def test_saving_an_approval_prunes_expired_rows(monkeypatch) -> None:
+    """Expired approval rows are deleted on the write path, not just filtered."""
+    from tools import idempotency_store
+
+    monkeypatch.setenv("HERMES_SESSION_APPROVAL_TTL_SECONDS", "60")
+    idempotency_store.save_session_approval("abandoned-session", "rm", now=1_000.0)
+    idempotency_store.save_session_approval("live-session", "rm", now=2_000.0)
+
+    with idempotency_store._transaction() as conn:
+        rows = conn.execute(
+            "SELECT session_key FROM session_approvals ORDER BY session_key"
+        ).fetchall()
+    assert [row["session_key"] for row in rows] == ["live-session"]
+
+
+def test_approval_raced_by_clear_session_leaves_no_durable_row(
+    _isolated_session, monkeypatch
+) -> None:
+    """A clear_session landing between the in-memory grant and the durable
+    write must win: the just-written row is dropped, not resurrected after a
+    restart."""
+    from tools import idempotency_store
+
+    real_save = idempotency_store.save_session_approval
+
+    def racing_save(session_key, pattern_key, **kwargs):
+        # clear_session completes (memory AND store) before this write lands.
+        approval_mod.clear_session(session_key)
+        real_save(session_key, pattern_key, **kwargs)
+
+    monkeypatch.setattr(idempotency_store, "save_session_approval", racing_save)
+    approval_mod.approve_session(_isolated_session, "rm")
+    monkeypatch.setattr(idempotency_store, "save_session_approval", real_save)
+
+    with approval_mod._lock:
+        approval_mod._session_approved.clear()
+    assert not approval_mod.is_approved(_isolated_session, "rm")
+    assert idempotency_store.load_session_approvals(_isolated_session) == set()

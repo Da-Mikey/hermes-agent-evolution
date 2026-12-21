@@ -119,18 +119,38 @@ def _preview_text(text: str) -> str:
     )
 
 
+def _preview_key(key: Any, taken: Set[str]) -> str:
+    """Redact, bound and de-duplicate one dict key.
+
+    Keys used to be copied verbatim, so one 50k-char key kept the stored
+    preview unbounded even though every value was capped (#567 follow-up).
+    Keys get the same redact-then-cap treatment as string values and are
+    always strings: JSON object keys are strings, and a non-str key breaks
+    ``json.dumps(..., sort_keys=True)``. A cap can collapse two long keys
+    onto the same prefix, so a collision gets a numeric suffix rather than
+    silently overwriting the first entry.
+    """
+    raw = str(key)
+    candidate = _preview_text(raw)
+    suffix = 2
+    while candidate in taken:
+        candidate = _preview_text(f"{raw}#{suffix}")
+        suffix += 1
+    return candidate
+
+
 def _preview_value(value: Any, depth: int = 0) -> Any:
     if depth > MAX_PREVIEW_DEPTH:
         return "<…: depth limit>"
     if isinstance(value, str):
         return _preview_text(value)
     if isinstance(value, dict):
-        out = {
-            k: _preview_value(v, depth + 1)
-            for k, v in list(value.items())[:MAX_PREVIEW_ITEMS]
-        }
+        out: Dict[str, Any] = {}
+        for k, v in list(value.items())[:MAX_PREVIEW_ITEMS]:
+            out[_preview_key(k, set(out))] = _preview_value(v, depth + 1)
         if len(value) > MAX_PREVIEW_ITEMS:
-            out["…"] = f"<+{len(value) - MAX_PREVIEW_ITEMS} keys>"
+            marker = _preview_key("…", set(out))
+            out[marker] = f"<+{len(value) - MAX_PREVIEW_ITEMS} keys>"
         return out
     if isinstance(value, (list, tuple)):
         out_list = [
@@ -294,14 +314,24 @@ def approval_ttl_seconds() -> float:
 def save_session_approval(
     session_key: str, pattern_key: str, *, now: Optional[float] = None
 ) -> None:
-    """Persist one session approval, stamped with the approval time."""
+    """Persist one session approval, stamped with the approval time.
+
+    Also prunes rows that have already expired: they were filtered at read
+    time but never deleted, so the table grew without bound for abandoned
+    session keys (#567 follow-up). The write path is the natural caller
+    because every approval writes exactly one row.
+    """
     stamp = time.time() if now is None else now
+    cutoff = stamp - approval_ttl_seconds()
     with _transaction() as conn:
         conn.execute(
             "INSERT INTO session_approvals (session_key, pattern_key, approved_at) "
             "VALUES (?, ?, ?) ON CONFLICT(session_key, pattern_key) "
             "DO UPDATE SET approved_at = excluded.approved_at",
             (session_key, pattern_key, stamp),
+        )
+        conn.execute(
+            "DELETE FROM session_approvals WHERE approved_at < ?", (cutoff,)
         )
 
 

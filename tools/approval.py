@@ -339,6 +339,22 @@ def approve_session(session_key: str, pattern_key: str):
                 session_key,
                 exc_info=True,
             )
+            return
+        # A clear_session that ran between the in-memory grant and the durable
+        # write must win: it deletes the store rows before this write lands, so
+        # the just-written row would otherwise come back after a restart. If
+        # the in-memory grant is gone now, drop the durable row too.
+        with _lock:
+            still_approved = pattern_key in _session_approved.get(session_key, set())
+        if not still_approved:
+            try:
+                idempotency_store.clear_session_approvals(session_key)
+            except Exception:
+                logger.debug(
+                    "approval: could not drop raced session approval for %s",
+                    session_key,
+                    exc_info=True,
+                )
 
 
 def _persisted_session_approvals(session_key: str) -> set:
