@@ -167,6 +167,76 @@ def parse_provenance(stored: str):
     return display, src, tier
 
 
+# Clause delimiters for the same-entry collateral report (#646). Memory entries
+# are prose written by the agent: a sentence end, a semicolon, a comma that
+# opens a new lowercase clause, a newline or the entry delimiter all mark where
+# one separately-droppable fact can end.
+_CLAUSE_SPLIT_RE = re.compile(r"§|\n+|;\s*|(?<=[.!?])\s+|,\s+(?=[a-z(\[])")
+
+
+def _clause_segments(text: str) -> List[str]:
+    """Best-effort split of one entry's display text into clause-like segments.
+
+    A heuristic, not a parser: it exists so remove/replace can name the facts
+    that went with the entry. Fragments under 8 characters are dropped — too
+    short to hold a fact on their own.
+    """
+    segments = [seg.strip(" .\t;,") for seg in _CLAUSE_SPLIT_RE.split(text or "")]
+    return [seg for seg in segments if len(seg) >= 8]
+
+
+def collateral_clauses(
+    superseded_text: str, kept_text: str, *, substring_match: bool
+) -> List[str]:
+    """Clauses of ``superseded_text`` that ``kept_text`` does not account for.
+
+    ``substring_match`` is the remove case: the caller named the entry with a
+    short unique substring, so a clause is accounted for when it contains it.
+    Otherwise (replace) the caller supplied the whole new entry, so a clause is
+    accounted for only when the new text still contains it verbatim.
+    """
+    kept = (kept_text or "").strip().lower()
+    if not kept:
+        return []
+    out: List[str] = []
+    for seg in _clause_segments(superseded_text):
+        low = seg.lower()
+        accounted = kept in low if substring_match else low in kept
+        if not accounted:
+            out.append(seg)
+    return out
+
+
+def _note_collateral(
+    target: str, action: str, collateral: List[str], entry_count: int
+) -> None:
+    """Best-effort audit line so a run of collateral deletions is visible (#646).
+
+    One remove that drops unrelated facts is easy to miss in a chat log; the
+    audit trail is where a spike shows. Never raises.
+    """
+    if not collateral:
+        return
+    try:
+        from agent.audit_trail import record_event
+
+        record_event(
+            event_type="action",
+            session_id=os.environ.get("HERMES_SESSION_ID") or "memory_store",
+            tool_name="memory",
+            status="success",
+            metadata={
+                "memory_action": action,
+                "target": target,
+                "collateral_count": len(collateral),
+                "collateral": collateral[:10],
+                "entry_count": entry_count,
+            },
+        )
+    except Exception:  # pragma: no cover - audit must never block a write
+        logger.debug("memory collateral audit event failed", exc_info=True)
+
+
 # ---------------------------------------------------------------------------
 # Entry-boundary safety (issue #436)
 #
@@ -1912,6 +1982,11 @@ class MemoryStore:
             # entry (#117952) — surface the full text that was overwritten so
             # a whole-entry write is never silent.
             overwritten = entries[idx]
+            # #646 — clauses of the entry being superseded that the new content
+            # does not carry forward.
+            collateral = collateral_clauses(
+                parse_provenance(overwritten)[0], new_content, substring_match=False
+            )
             limit = self._char_limit(target)
 
             # Check that replacement doesn't blow the budget
@@ -1945,7 +2020,10 @@ class MemoryStore:
                         "Entry replaced (evicted %d %s entr%s to make room)."
                         % (len(evicted), label, "y" if len(evicted) == 1 else "ies"),
                         replaced_entry=overwritten,
+                        collateral=collateral,
+                        collateral_count=len(collateral),
                     )
+                    _note_collateral(target, "replace", collateral, len(surviving))
                     if redacted:
                         resp["redacted"] = True
                         resp["redaction_note"] = _redaction_notice()
@@ -1971,8 +2049,13 @@ class MemoryStore:
             self.save_to_disk(target)
 
         resp = self._success_response(
-            target, "Entry replaced.", replaced_entry=overwritten
+            target,
+            "Entry replaced.",
+            replaced_entry=overwritten,
+            collateral=collateral,
+            collateral_count=len(collateral),
         )
+        _note_collateral(target, "replace", collateral, len(entries))
         if redacted:
             resp["redacted"] = True
             resp["redaction_note"] = _redaction_notice()
@@ -2007,9 +2090,20 @@ class MemoryStore:
             self._set_entries(target, entries)
             self.save_to_disk(target)
 
-        return self._success_response(
-            target, "Entry removed.", removed_entry=removed_entry
+        # #646 — the whole entry goes, by contract; say which of its clauses
+        # old_text never named, so a fact that leaves with it is not silent.
+        collateral = collateral_clauses(
+            parse_provenance(removed_entry)[0], old_text, substring_match=True
         )
+        resp = self._success_response(
+            target,
+            "Entry removed.",
+            removed_entry=removed_entry,
+            collateral=collateral,
+            collateral_count=len(collateral),
+        )
+        _note_collateral(target, "remove", collateral, len(entries))
+        return resp
 
     def compact(
         self,
