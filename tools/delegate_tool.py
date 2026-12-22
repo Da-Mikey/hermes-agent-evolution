@@ -1286,14 +1286,25 @@ def delegate_task(
             # Audit trail (#3065)
             try:
                 from agent.audit_trail import record_event
+                from tools.delegation_live_log import transcript_digest
                 _sid = str(getattr(parent_agent, "session_id", "") or origin[1] or "delegation")
                 for _entry in res_data["results"]:
                     _t_idx = _entry.get("task_index", 0)
                     _tid = f"{live_deleg_id}_task_{_t_idx}" if live_deleg_id else None
                     _refs = []
+                    _digest_meta: Dict[str, Any] = {}
                     _lt = _entry.get("live_transcript")
                     if _lt:
                         _refs.append(str(_lt))
+                        # #642: record what the transcript was when the child
+                        # finished; the hash chain protects this row, not the file.
+                        _td = transcript_digest(_lt)
+                        if _td:
+                            _digest_meta = {
+                                "transcript_sha256": _td["sha256"],
+                                "transcript_bytes": _td["bytes"],
+                                "transcript_lines": _td["lines"],
+                            }
                     elif live_deleg_id:
                         _refs.append(f"/tmp/hermes/delegations/{live_deleg_id}/task-{_t_idx}.log")  # no-tmp: ok — historical delegation log path
                     record_event(
@@ -1308,6 +1319,7 @@ def delegate_task(
                             "exit_reason": _entry.get("exit_reason"),
                             "api_calls": _entry.get("api_calls", 0),
                             "duration_seconds": _entry.get("duration_seconds", 0.0),
+                            **_digest_meta,
                         },
                         task_id=_tid,
                     )

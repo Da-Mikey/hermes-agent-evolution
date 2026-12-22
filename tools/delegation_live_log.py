@@ -10,8 +10,10 @@ agent loop; append mode per write (close() is the flush); 7-day retention.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import os
 import shutil
 import threading
 import time
@@ -195,13 +197,65 @@ class LiveTranscriptWriter:
             handler(self, tool_name, preview, args, kwargs)
 
     def finalize(self, entry: Dict[str, Any]) -> None:
-        """Terminal marker with exit-reason detail subagent.complete lacks."""
+        """Terminal marker with exit-reason detail subagent.complete lacks.
+
+        Also seals the file read-only: the transcript is complete once the child
+        has joined, and a later mutation is what the audit digest (#642) catches.
+        """
         exit_reason = entry.get("exit_reason")
         self.marker(_joined(
             f"end status={entry.get('status', '?')}",
             f"exit_reason={exit_reason}" if exit_reason else "",
             "(iteration budget exhausted)" if exit_reason == "max_iterations" else "",
             f"error: {_one_line(entry['error'], _RESULT_MAX)}" if entry.get("error") else ""))
+        self.seal()
+
+    def seal(self) -> None:
+        """Drop the file to 0444 so a finished transcript is not appended to.
+
+        Best-effort, and not a boundary on its own: the child runs as the same
+        user and could chmod it back. The control that survives that is the
+        sha256 the audit trail records at completion (see transcript_digest).
+        """
+        if not self._ok or self.path is None:
+            return
+        with _best_effort("seal"):
+            os.chmod(self.path, 0o444)
+
+
+def transcript_digest(path: Any) -> Optional[Dict[str, Any]]:
+    """sha256 + byte and line count of one live transcript, or None if unreadable.
+
+    Recorded in the hash-chained delegation audit event (#642): the child can
+    write to this file, the audit row that points at it it cannot rewrite.
+    """
+    try:
+        data = Path(path).read_bytes()
+    except (OSError, TypeError, ValueError):
+        return None
+    return {
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "bytes": len(data),
+        "lines": data.count(b"\n"),
+    }
+
+
+def verify_transcript_digest(path: Any, expected_sha256: Optional[str]) -> Dict[str, Any]:
+    """Check a transcript's current bytes against the digest recorded at completion.
+
+    Attribution reads this file, so a mismatch (or a missing file, or no digest
+    recorded) is a failure that belongs to the child it was recorded for — never
+    to a sibling. Returns ``{"ok": bool, "actual": <sha256|None>, "reason": str}``.
+    """
+    current = transcript_digest(path)
+    if current is None:
+        return {"ok": False, "actual": None, "reason": "transcript missing or unreadable"}
+    if not expected_sha256:
+        return {"ok": False, "actual": current["sha256"], "reason": "no digest recorded"}
+    if current["sha256"] != str(expected_sha256):
+        return {"ok": False, "actual": current["sha256"],
+                "reason": "transcript changed after completion"}
+    return {"ok": True, "actual": current["sha256"], "reason": "match"}
 
 
 def wrap_progress_callback(inner_cb, writer: LiveTranscriptWriter):

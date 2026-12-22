@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import pathlib
 import threading
 from unittest.mock import MagicMock, patch
 import pytest
 
 from agent import audit_trail
 from tools.delegate_tool import delegate_task
+from tools.delegation_live_log import verify_transcript_digest
 
 
 @pytest.fixture(autouse=True)
@@ -77,4 +81,36 @@ def test_delegate_task_records_audit_event():
     assert recon["valid_chain"] is True
     assert len(recon["delegations"]) == 1
     assert any("task-0.log" in art for art in recon["artifacts"])
+
+
+def test_delegation_audit_records_transcript_digest():
+    parent = _make_mock_parent(session_id="session-digest")
+
+    mock_child_result = {
+        "task_index": 0,
+        "status": "completed",
+        "summary": "Did the thing",
+        "api_calls": 1,
+        "duration_seconds": 0.2,
+    }
+
+    with patch("tools.delegate_tool._run_single_child", return_value=mock_child_result):
+        res_str = delegate_task(goal="Digest the live transcript", parent_agent=parent)
+        res = json.loads(res_str)
+
+    transcript = res["results"][0]["live_transcript"]
+    raw = pathlib.Path(transcript).read_bytes()
+    events = audit_trail.query_trail(session_id="session-digest")
+    meta = events[0]["payload"]["metadata"]
+    assert meta["transcript_sha256"] == hashlib.sha256(raw).hexdigest()
+    assert meta["transcript_bytes"] == len(raw)
+    assert meta["transcript_lines"] == raw.count(b"\n")
+    assert verify_transcript_digest(transcript, meta["transcript_sha256"])["ok"] is True
+
+    # A byte appended after completion is flagged by the verifier (#642).
+    os.chmod(transcript, 0o644)
+    pathlib.Path(transcript).write_bytes(raw + b"tampered after completion\n")
+    verdict = verify_transcript_digest(transcript, meta["transcript_sha256"])
+    assert verdict["ok"] is False
+    assert verdict["reason"] == "transcript changed after completion"
 

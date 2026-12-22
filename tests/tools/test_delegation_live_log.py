@@ -9,7 +9,10 @@ Covers:
 - delegate_task return-shape: live_transcripts in sync + background dispatch
 """
 
+import hashlib
 import json
+import os
+import stat
 from unittest.mock import MagicMock
 
 import pytest
@@ -18,6 +21,8 @@ from tools.delegation_live_log import (
     LiveTranscriptWriter,
     create_live_transcripts,
     live_transcript_root,
+    transcript_digest,
+    verify_transcript_digest,
     wrap_progress_callback,
 )
 
@@ -314,3 +319,56 @@ def test_benign_transcript_content_is_untouched():
     assert "src/parser.py" in body
     assert "def parse(x)" in body
     assert "refactor the parser" in body
+
+
+# ---------------------------------------------------------------------------
+# Transcript integrity: digest + seal (#642)
+# ---------------------------------------------------------------------------
+
+
+def test_finalize_seals_transcript_read_only():
+    w = LiveTranscriptWriter("deleg_seal", 0, "g")
+    w.finalize({"status": "completed"})
+    assert stat.S_IMODE(os.stat(w.path).st_mode) == 0o444
+
+
+def test_write_after_finalize_does_not_change_the_bytes():
+    w = LiveTranscriptWriter("deleg_seal_late", 0, "g")
+    w.finalize({"status": "completed"})
+    before = w.path.read_bytes()
+    w.event("assistant", "late line the child should not be able to add")
+    assert w.path.read_bytes() == before
+
+
+def test_digest_matches_file_and_verifies():
+    w = LiveTranscriptWriter("deleg_digest_ok", 0, "g")
+    w.finalize({"status": "completed"})
+    raw = w.path.read_bytes()
+    d = transcript_digest(w.path)
+    assert d["sha256"] == hashlib.sha256(raw).hexdigest()
+    assert d["bytes"] == len(raw)
+    assert d["lines"] == raw.count(b"\n")
+    assert verify_transcript_digest(w.path, d["sha256"])["ok"] is True
+
+
+def test_one_byte_mutation_after_completion_is_flagged():
+    w = LiveTranscriptWriter("deleg_digest_tamper", 0, "g")
+    w.finalize({"status": "completed"})
+    expected = transcript_digest(w.path)["sha256"]
+    os.chmod(w.path, 0o644)  # a same-user child could chmod it back
+    data = bytearray(w.path.read_bytes())
+    data[0] = data[0] ^ 0x01
+    w.path.write_bytes(bytes(data))
+    verdict = verify_transcript_digest(w.path, expected)
+    assert verdict["ok"] is False
+    assert verdict["reason"] == "transcript changed after completion"
+    assert verdict["actual"] != expected
+
+
+def test_missing_transcript_and_missing_digest_are_not_ok():
+    w = LiveTranscriptWriter("deleg_digest_gone", 0, "g")
+    no_digest = verify_transcript_digest(w.path, None)
+    assert no_digest["ok"] is False and no_digest["reason"] == "no digest recorded"
+    w.path.unlink()
+    gone = verify_transcript_digest(w.path, "0" * 64)
+    assert gone["ok"] is False and gone["reason"] == "transcript missing or unreadable"
