@@ -614,6 +614,29 @@ class TestMemoryStoreReplace:
         # instead of looping blindly (#42405, co-author #42417).
         assert result["current_entries"] == ["fact A"]
 
+    def test_replace_reports_clauses_the_new_entry_dropped(self, store):
+        store.add(
+            "memory",
+            "Dishwasher blips are routine. Decos stay 10.0.0.1-6. Wife works from home.",
+        )
+        result = store.replace(
+            "memory", "Dishwasher", "Dishwasher blips are routine. New fact here now."
+        )
+        assert result["success"] is True
+        assert result["collateral_count"] == len(result["collateral"]) >= 1
+        joined = " | ".join(result["collateral"])
+        assert "10.0.0.1-6" in joined
+        assert "Wife works from home" in joined
+        assert "Dishwasher blips are routine" not in joined
+        assert result["entry_count"] == 1
+
+    def test_replace_carrying_every_clause_forward_has_no_collateral(self, store):
+        store.add("memory", "Python 3.11 project")
+        result = store.replace("memory", "3.11", "Python 3.11 project")
+        assert result["success"] is True
+        assert result["collateral"] == []
+        assert result["collateral_count"] == 0
+
     def test_replace_whole_entry_contract(self, store):
         """Regression for #117952 / #59184: replace commits content as the COMPLETE
         new entry (old_text only locates it), and the response surfaces the full text
@@ -684,6 +707,26 @@ class TestMemoryStoreRemove:
         result = store.remove("memory", "temporary")
         assert result["success"] is True
         assert len(store.memory_entries) == 0
+
+    def test_remove_reports_collateral_clauses(self, store):
+        store.add(
+            "memory",
+            "Geyser is manual-only. Cottage wifi uses deco-3, password in the vault.",
+        )
+        result = store.remove("memory", "Geyser is manual-only")
+        assert result["success"] is True
+        assert result["collateral_count"] == len(result["collateral"]) >= 1
+        joined = " | ".join(result["collateral"])
+        assert "deco-3" in joined
+        assert all("geyser" not in c.lower() for c in result["collateral"])
+        assert result["entry_count"] == 0
+
+    def test_remove_without_collateral_reports_an_empty_list(self, store):
+        store.add("memory", "temporary note")
+        result = store.remove("memory", "temporary")
+        assert result["success"] is True
+        assert result["collateral"] == []
+        assert result["collateral_count"] == 0
 
     def test_remove_no_match(self, store):
         store.add("memory", "fact A")
