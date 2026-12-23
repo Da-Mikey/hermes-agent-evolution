@@ -175,6 +175,14 @@ _PERSISTENT_OTHER_HINT: str = (
     "it can be decomposed into a named bucket."
 )
 
+# #655 — a failure whose own payload prints a recovery instruction is a designed refusal, not an
+# opaque defect. Stamping it "Non-retryable: persistent_error" contradicts the correction that
+# sits beside it. Same principle as the #365 write_file stale-read rule, applied to any payload.
+_RECOVERY_CUE_RE = re.compile(
+    r"\b(?:next_action|recovery_hint)\b|\bRetry with\b|\bSubstitute the real value\b",
+    re.IGNORECASE,
+)
+
 SAFETY_GATE_RECOVERY_HINT = (
     "Do not retry or bypass this safety refusal with another tool, shell write, "
     "or reworded content. Stop and report the blocked operation and risk flags "
@@ -430,6 +438,13 @@ _BUILTIN_RULES: list[_Rule] = [
         r"invalid (?:argument|parameter|mode|value)",
         ToolFailureCategory.invalid_arguments,
     ),
+    # #655 — the deferred bridge and the delegation guard say "requires", not
+    # "required"/"must be", so their correctable refusals fell into the opaque
+    # persistent_error bucket while the payload itself printed the fixed call.
+    _rule(r"\brequires\s+(?:a\s+|an\s+)?['\"]", ToolFailureCategory.invalid_arguments),
+    _rule(r"\btakes exactly one\b", ToolFailureCategory.invalid_arguments),
+    _rule(r"unexpanded template marker", ToolFailureCategory.invalid_arguments),
+    _rule(r"regex parse error", ToolFailureCategory.invalid_arguments),
 ]
 
 # Runtime-registered rules take priority over the built-ins.
@@ -553,6 +568,14 @@ def _classify_text(text: str, tool_type: ToolType) -> ToolFailureClassification:
         if not text.strip()
         else ToolFailureCategory.persistent_error
     )
+    if category is ToolFailureCategory.persistent_error and _RECOVERY_CUE_RE.search(text):
+        # #655 — no text rule matched, but the payload prints its own recovery.
+        return ToolFailureClassification(
+            category=ToolFailureCategory.designed_refusal,
+            tool_type=tool_type,
+            hint=_CATEGORY_HINTS[ToolFailureCategory.designed_refusal],
+            should_retry=_retry_for(ToolFailureCategory.designed_refusal, None),
+        )
     # #3010 — actionable fall-through: name the fingerprint, no blind retry.
     hint = _CATEGORY_HINTS[category]
     if category is ToolFailureCategory.persistent_error:

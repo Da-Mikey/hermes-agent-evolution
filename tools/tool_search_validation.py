@@ -149,7 +149,10 @@ def normalize_tool_call_entries(args: Dict[str, Any]) -> Tuple[List[Dict[str, An
     if raw_calls is None:
         # Legacy single shape.
         if not str(args.get("name") or "").strip():
-            return [], "tool_call requires 'calls' (an array of {name, arguments})"
+            return [], (
+                "tool_call requires 'calls' (an array of {name, arguments}). "
+                'Retry with: {"calls":[{"name":"<tool name>","arguments":{...}}]}'
+            )
         raw_calls = [{"name": args.get("name"), "arguments": args.get("arguments")}]
     if isinstance(raw_calls, str):
         # Tolerate the model emitting the batch envelope as a JSON string —
