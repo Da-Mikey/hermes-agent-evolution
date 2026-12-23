@@ -613,6 +613,15 @@ _QUOTE_MASKED_DANGEROUS_DESCRIPTIONS = frozenset({
     "dynamic shell word may expand to arbitrary program execution flag",
 })
 
+# SQL rules describe text that only acts when it reaches a SQL client; a grep/egrep search
+# pattern that merely names the statement is data (#653). These are matched against the
+# grep-pattern-masked variant, so masking applies to no other rule.
+_GREP_PATTERN_MASKED_DANGEROUS_DESCRIPTIONS = frozenset({
+    "SQL DROP",
+    "SQL DELETE without WHERE",
+    "SQL TRUNCATE",
+})
+
 # Content-level rules (ported from tirith in #133832, where they were separate findings with their own
 # keys). They describe WHAT the command carries rather than which verb runs it, so a command that also
 # matches one of them needs consent for it even when its first, verb-level rule is already approved.
@@ -921,10 +930,15 @@ def _inside_quote_or_substitution(command: str, start: int) -> bool:
     return quote is not None or sub_depth > 0 or backtick_open
 
 
-def _quoted_grep_pattern_spans(command: str) -> tuple[list[tuple[int, int]], bool]:
+def _quoted_grep_pattern_spans(
+    command: str, *, any_dialect: bool = False
+) -> tuple[list[tuple[int, int]], bool]:
     """Structurally locate quoted grep PCRE operands -> (spans, malformed). On an ambiguous or
     malformed grep parse callers fail closed and use the original command: no text is hidden on
-    an uncertain parse."""
+    an uncertain parse.
+
+    ``any_dialect`` widens the result from PCRE-only greps to every grep/egrep pattern operand
+    (used by the SQL rules — a search pattern is data whatever dialect it is written in, #653)."""
     spans: list[tuple[int, int]] = []
     offset = 0
     for segment in _iter_top_level_shell_segments(command):
@@ -983,11 +997,14 @@ def _quoted_grep_pattern_spans(command: str) -> tuple[list[tuple[int, int]], boo
                 if operand_index is None:
                     return [], pcre
                 pattern_indexes.append(operand_index)
-            if pcre:
-                spans.extend(
-                    (segment_at + token_start, segment_at + token_end)
-                    for _, token_start, token_end, quoted in map(args.__getitem__, pattern_indexes) if quoted
-                )
+            if pcre or any_dialect:
+                for _, token_start, token_end, quoted in map(args.__getitem__, pattern_indexes):
+                    raw = segment[token_start:token_end]
+                    # `quoted` is the inert (single-quoted) flag. any_dialect also accepts a
+                    # double-quoted operand — the caller keeps $(...) / backtick spans raw.
+                    double_quoted = len(raw) >= 2 and raw[0] == raw[-1] == '"'
+                    if quoted or (any_dialect and double_quoted):
+                        spans.append((segment_at + token_start, segment_at + token_end))
     return spans, False
 
 
@@ -1006,6 +1023,22 @@ def _grep_safe_detection_variant(command: str) -> tuple[str, bool]:
     if malformed or not spans:
         return command, malformed
     return _splice(command, [(start, end, " " * (end - start)) for start, end in spans]), False
+
+
+def _grep_pattern_masked_variant(command: str) -> str:
+    """Blank out quoted grep/egrep pattern operands of ANY dialect, so a search pattern cannot trip
+    a rule that describes text rather than an action (#653). A span carrying a command substitution
+    or backtick stays raw — the shell really executes those — and a malformed parse returns the
+    command untouched (fail closed)."""
+    spans, malformed = _quoted_grep_pattern_spans(command, any_dialect=True)
+    if malformed or not spans:
+        return command
+    edits = [
+        (start, end, " " * (end - start))
+        for start, end in spans
+        if "$(" not in command[start:end] and "`" not in command[start:end]
+    ]
+    return _splice(command, edits) if edits else command
 
 
 def _interpreter_family(executable: str) -> str | None:
@@ -1713,6 +1746,7 @@ def _iter_dangerous_descriptions(command: str, only: frozenset[str] | None = Non
     for command_variant in _command_detection_variants(command):
         command_lower = _lower_preserving_flags(command_variant)
         masked_lower: str | None = None
+        grep_masked_lower: str | None = None
         for pattern_re, description in DANGEROUS_PATTERNS_COMPILED:
             if description in _QUOTE_MASKED_DANGEROUS_DESCRIPTIONS:
                 if masked_lower is None:
@@ -1720,6 +1754,13 @@ def _iter_dangerous_descriptions(command: str, only: frozenset[str] | None = Non
                         _mask_quoted_prose(command_variant)
                     )
                 if pattern_re.search(masked_lower):
+                    yield description
+            elif description in _GREP_PATTERN_MASKED_DANGEROUS_DESCRIPTIONS:
+                if grep_masked_lower is None:
+                    grep_masked_lower = _lower_preserving_flags(
+                        _grep_pattern_masked_variant(command_variant)
+                    )
+                if pattern_re.search(grep_masked_lower):
                     yield description
             elif any(description != _CREDENTIAL_UPLOAD_DESCRIPTION
                      or _upload_flag_owned_by_curl_or_wget(command_lower, match.start())
