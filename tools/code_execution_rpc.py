@@ -30,11 +30,13 @@ def _default_dispatch(task_id):
     return lambda tool_name, tool_args: handle_function_call(tool_name, tool_args, task_id=task_id)
 
 
-def _rpc_token_ok(request: dict, rpc_token: str) -> bool:
+def _rpc_token_ok(request: object, rpc_token: str) -> bool:
     """Constant-time token check; an empty server token fails closed. Compared as bytes:
-    compare_digest raises TypeError on a non-ASCII str, and the token is script-supplied JSON."""
-    return bool(rpc_token) and secrets.compare_digest(
-        str(request.get("token") or "").encode(), rpc_token.encode()
+    compare_digest raises TypeError on a non-ASCII str, and the token is script-supplied JSON.
+    Never raises: the request is whatever JSON the sender wrote, so one that is not an object is
+    refused, and a token no UTF-8 text encodes (a lone surrogate) is compared in escaped form."""
+    return bool(rpc_token) and isinstance(request, dict) and secrets.compare_digest(
+        str(request.get("token") or "").encode("utf-8", "backslashreplace"), rpc_token.encode()
     )
 
 
