@@ -16,6 +16,17 @@ _log = logging.getLogger(__name__)
 _lock = threading.Lock()
 EVENT_TOOL_CALL_COMPLETE = "tool_call_complete"
 EVENT_TOOL_CALL_BLOCKED = "tool_call_blocked"
+# A turn the provider-side safeguard stopped: the model answered with a refusal
+# instead of a tool call, so neither of the tool-call events above is written.
+EVENT_PROVIDER_SAFEGUARD_BLOCK = "provider_safeguard_block"
+KNOWN_EVENTS = frozenset({
+    EVENT_TOOL_CALL_COMPLETE,
+    EVENT_TOOL_CALL_BLOCKED,
+    EVENT_PROVIDER_SAFEGUARD_BLOCK,
+})
+# Sticky: set once when reading security.audit_log raised.  A false _is_enabled()
+# then means "the config could not be read", not "the owner left it off".
+_config_load_failed = False
 _REDACTED = (
     "access_token",
     "refresh_token",
@@ -44,15 +55,34 @@ def _log_path() -> Path:
 
 
 def _is_enabled() -> bool:
-    """``security.audit_log`` via ``load_config_readonly()`` (not raw yaml)."""
+    """``security.audit_log`` via ``load_config_readonly()`` (not raw yaml).
+
+    Fail-open, but not silently: a config read that raises logs one WARNING and
+    latches ``_config_load_failed`` so an operator (or a test) can tell a dark
+    audit log apart from a missing event.
+    """
+    global _config_load_failed
     try:
         from hermes_cli.config import load_config_readonly
 
         return bool(
             (load_config_readonly() or {}).get("security", {}).get("audit_log", False)
         )
-    except Exception:
+    except Exception as e:
+        if not _config_load_failed:
+            _config_load_failed = True
+            _log.warning(
+                "audit log disabled: security.audit_log could not be read (%s: %s) — "
+                "no audit events will be written this process",
+                type(e).__name__,
+                e,
+            )
         return False
+
+
+def config_load_failed() -> bool:
+    """True once a ``security.audit_log`` config read has raised in this process."""
+    return _config_load_failed
 
 
 def log_audit_event(

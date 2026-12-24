@@ -70,3 +70,45 @@ def test_write_failure_is_silent(home):
     _enable(home)
     (home / "logs").write_text("occupied", encoding="utf-8")
     log_audit_event(EVENT_TOOL_CALL_COMPLETE, tool_name="x")
+
+
+def test_config_read_failure_warns_once_and_latches(home, monkeypatch, caplog):
+    import agent.audit_log as audit_log
+    from hermes_cli import config as hermes_config
+
+    monkeypatch.setattr(audit_log, "_config_load_failed", False)
+
+    def _boom():
+        raise RuntimeError("config unreadable")
+
+    monkeypatch.setattr(hermes_config, "load_config_readonly", _boom)
+    with caplog.at_level("WARNING", logger="agent.audit_log"):
+        assert audit_log._is_enabled() is False
+        assert audit_log._is_enabled() is False
+        # fail-open: a write attempt still returns instead of raising
+        log_audit_event(audit_log.EVENT_TOOL_CALL_COMPLETE, tool_name="x")
+
+    warnings = [r for r in caplog.records if "audit log disabled" in r.getMessage()]
+    assert len(warnings) == 1, [r.getMessage() for r in caplog.records]
+    assert "RuntimeError" in warnings[0].getMessage()
+    assert audit_log.config_load_failed() is True
+    assert not _log_path().exists()
+
+
+def test_provider_safeguard_block_is_a_known_event(home):
+    import agent.audit_log as audit_log
+
+    assert audit_log.EVENT_PROVIDER_SAFEGUARD_BLOCK in audit_log.KNOWN_EVENTS
+    assert EVENT_TOOL_CALL_COMPLETE in audit_log.KNOWN_EVENTS
+    assert EVENT_TOOL_CALL_BLOCKED in audit_log.KNOWN_EVENTS
+    _enable(home)
+    log_audit_event(
+        audit_log.EVENT_PROVIDER_SAFEGUARD_BLOCK,
+        session_id="s1",
+        turn_id="t2",
+        status="refused",
+        provider="deepseek",
+    )
+    entry = json.loads(_log_path().read_text(encoding="utf-8"))
+    assert entry["event"] == "provider_safeguard_block"
+    assert entry["status"] == "refused" and entry["turn_id"] == "t2"
