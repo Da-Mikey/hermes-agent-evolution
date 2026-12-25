@@ -14,6 +14,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -23,8 +24,26 @@ import uuid
 
 from hermes_constants import get_hermes_home
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_RETENTION_DAYS = 90
 _GENESIS = "genesis"
+
+#: Audit settings live under this config key; a failed read names it (#660).
+_AUDIT_CONFIG_KEY = "security.audit"
+
+#: Structured event vocabulary. The original four describe work that happened;
+#: a provider-side safety refusal produced no tool call and no artifact, so it
+#: needs its own type to be visible at all (#660).
+EVENT_PROVIDER_SAFEGUARD_BLOCK = "provider_safeguard_block"
+EVENT_TYPES = frozenset(
+    {"action", "artifact", "validation", "delegation", EVENT_PROVIDER_SAFEGUARD_BLOCK}
+)
+
+#: Sticky per-process latch: True once a config read raised. Callers read it
+#: back through ``config_load_failed()`` so a trail running on defaults is
+#: distinguishable from a healthy one (#660).
+_CONFIG_LOAD_FAILED = False
 
 
 def _flock(fh, exclusive: bool) -> None:
@@ -69,7 +88,7 @@ class AuditEvent:
     """Structured audit event for autonomous agent actions and subagents."""
 
     event_id: str
-    event_type: str  # "action", "artifact", "validation", "delegation"
+    event_type: str  # "action", "artifact", "validation", "delegation", EVENT_PROVIDER_SAFEGUARD_BLOCK
     session_id: str
     task_id: Optional[str] = None
     parent_event_id: Optional[str] = None
@@ -128,27 +147,51 @@ class AuditEvent:
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def retention_days() -> int:
-    """Return the configured retention window in days (fail-open to default)."""
+def _load_audit_config() -> Dict[str, Any]:
+    """Read ``security.audit`` from config; fail open on a raising read, LOUDLY.
+
+    A read that raises is not the same as an unset key: the defaults below would
+    otherwise be indistinguishable from a healthy read (#660). The first failure
+    emits ONE WARNING naming the key, and the sticky latch records it for callers.
+    """
+    global _CONFIG_LOAD_FAILED
     try:
         from hermes_cli.config import load_config_readonly
 
-        cfg = (load_config_readonly().get("security") or {}).get("audit") or {}
+        return (load_config_readonly().get("security") or {}).get("audit") or {}
+    except Exception as exc:
+        if not _CONFIG_LOAD_FAILED:
+            logger.warning(
+                "Audit trail config key %s could not be read (%s: %s) — falling back to "
+                "defaults (enabled=True, retention_days=%s). Emitted once per process; "
+                "see audit_trail.config_load_failed().",
+                _AUDIT_CONFIG_KEY,
+                type(exc).__name__,
+                exc,
+                DEFAULT_RETENTION_DAYS,
+            )
+        _CONFIG_LOAD_FAILED = True
+        return {}
+
+
+def config_load_failed() -> bool:
+    """True once a ``security.audit`` config read has raised in this process (#660)."""
+    return _CONFIG_LOAD_FAILED
+
+
+def retention_days() -> int:
+    """Return the configured retention window in days (fail-open to default)."""
+    cfg = _load_audit_config()
+    try:
         val = int(cfg.get("retention_days", DEFAULT_RETENTION_DAYS))
-        return val if val > 0 else DEFAULT_RETENTION_DAYS
-    except Exception:
+    except (TypeError, ValueError):
         return DEFAULT_RETENTION_DAYS
+    return val if val > 0 else DEFAULT_RETENTION_DAYS
 
 
 def is_audit_enabled() -> bool:
     """Return whether the audit trail is enabled (default True)."""
-    try:
-        from hermes_cli.config import load_config_readonly
-
-        cfg = (load_config_readonly().get("security") or {}).get("audit") or {}
-        return bool(cfg.get("enabled", True))
-    except Exception:
-        return True
+    return bool(_load_audit_config().get("enabled", True))
 
 
 def _audit_path() -> Path:
