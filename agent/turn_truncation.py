@@ -597,6 +597,52 @@ def continue_codex_incomplete(
     )
 
 
+def _record_provider_safeguard_block(
+    agent: Any,
+    response: Any,
+    effective_task_id: Any,
+    refusal_text: str,
+    stop_details: Any,
+) -> None:
+    """#660 — record a provider-side safety refusal in the audit trail.
+
+    The refusal turn produced no tool call and no artifact, so without this event
+    it is indistinguishable from a turn that never ran. Called by
+    ``handle_content_policy_refusal`` (the ``finish_reason == content_filter``
+    producer) for both the fallback and the terminal branch.
+    """
+    try:
+        from agent.audit_trail import (
+            EVENT_PROVIDER_SAFEGUARD_BLOCK,
+            is_audit_enabled,
+            record_event,
+        )
+
+        if not is_audit_enabled():
+            return
+        sid = getattr(agent, "session_id", None)
+        if not isinstance(sid, str) or not sid:
+            sid = effective_task_id if isinstance(effective_task_id, str) and effective_task_id else "default"
+        stop_reason = getattr(response, "stop_reason", None)
+        if not isinstance(stop_reason, str):
+            stop_reason = None
+        record_event(
+            EVENT_PROVIDER_SAFEGUARD_BLOCK,
+            sid,
+            task_id=effective_task_id if isinstance(effective_task_id, str) else None,
+            status="denied",
+            metadata={
+                "provider": getattr(agent, "provider", None),
+                "model": getattr(agent, "model", None),
+                "stop_reason": stop_reason,
+                "category": stop_details.get("category") if isinstance(stop_details, dict) else None,
+                "refusal": refusal_text or "model declined to respond (content_filter)",
+            },
+        )
+    except Exception:
+        logger.debug("Audit trail provider_safeguard_block record failed", exc_info=True)
+
+
 @dataclass
 class RefusalVerdict:
     """Outcome of ``handle_content_policy_refusal``: ``"break"`` (fallback activated —
@@ -631,6 +677,9 @@ def handle_content_policy_refusal(
         _refusal_text = str(_stop_details.get("explanation") or "").strip() or (
             f"provider refusal category: {_stop_details['category']}" if _stop_details.get("category") else ""
         )
+
+    # #660 — the refusal is a real event in the trail, not a silent gap.
+    _record_provider_safeguard_block(agent, response, effective_task_id, _refusal_text, _stop_details)
 
     agent._invoke_api_request_error_hook(
         task_id=effective_task_id, turn_id=turn_id, api_request_id=api_request_id,

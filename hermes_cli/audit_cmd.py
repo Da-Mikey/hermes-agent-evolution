@@ -13,6 +13,17 @@ from agent import audit_trail
 def cmd_audit(args) -> None:
     subcmd = getattr(args, "audit_command", None) or "verify"
 
+    # #660 — read the audit config once and report a failed read: a trail running on
+    # defaults must be distinguishable from a healthy one.
+    audit_trail.is_audit_enabled()
+    if audit_trail.config_load_failed():
+        print(
+            "⚠ security.audit could not be read — audit settings fell back to defaults "
+            f"(enabled={audit_trail.is_audit_enabled()}, "
+            f"retention_days={audit_trail.retention_days()}).",
+            file=sys.stderr,
+        )
+
     if subcmd == "verify":
         path = Path(args.path) if getattr(args, "path", None) else None
         valid, count = audit_trail.verify(path)

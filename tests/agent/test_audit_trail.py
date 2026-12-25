@@ -1,6 +1,7 @@
 """Tests for the tamper-evident audit trail (issue #1719)."""
 
 import json
+import logging
 
 import pytest
 
@@ -71,6 +72,36 @@ def test_retention_days_default_and_config(tmp_path, monkeypatch):
     cfg._LOAD_CONFIG_CACHE.clear()
     cfg._RAW_CONFIG_CACHE.clear()
     assert audit_trail.retention_days() == 30
+
+
+def test_config_read_failure_warns_once_and_latches(monkeypatch, caplog):
+    import hermes_cli.config as cfg
+
+    monkeypatch.setattr(audit_trail, "_CONFIG_LOAD_FAILED", False)
+
+    def _boom():
+        raise RuntimeError("config unreadable")
+
+    monkeypatch.setattr(cfg, "load_config_readonly", _boom)
+    with caplog.at_level(logging.WARNING, logger="agent.audit_trail"):
+        assert audit_trail.is_audit_enabled() is True  # fail-open, not fail-silent
+        assert audit_trail.retention_days() == audit_trail.DEFAULT_RETENTION_DAYS
+        assert audit_trail.is_audit_enabled() is True
+
+    warnings = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.WARNING and r.name == "agent.audit_trail"
+    ]
+    assert len(warnings) == 1, "a config read that raises must warn exactly once"
+    assert "security.audit" in warnings[0].getMessage()
+    assert audit_trail.config_load_failed() is True
+
+
+def test_config_load_failed_is_false_on_a_healthy_read(monkeypatch):
+    monkeypatch.setattr(audit_trail, "_CONFIG_LOAD_FAILED", False)
+    audit_trail.is_audit_enabled()
+    assert audit_trail.config_load_failed() is False
 
 
 def test_audit_event_hash_inputs_and_serialization():
