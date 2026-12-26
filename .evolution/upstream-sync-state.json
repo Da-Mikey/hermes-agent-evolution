@@ -5,7 +5,7 @@
   "our_version": "0.16.0",
   "synced_at": "2026-06-13",
   "deferred": [],
-  "_note": "synced_through_commit is the LOGICAL cursor: the upstream commit through which evolution-upstream-sync has ACCOUNTED for every commit (applied OR deferred). Each run processes the next <=25 commits AFTER it (oldest-first) and advances it \u2014 so nothing in the window is ever silently skipped. Seeded to the merge-base of our main and upstream/main (the honest contiguous synced point). synced_through_tag/date = newest upstream release tag that is an ancestor of the cursor (mirrored into __release_date__ for the banner); they advance ONLY when the cursor crosses a new tag. deferred[] records commits evaluated but not applied (conflict/irrelevant) with reasons, for owner review.",
+  "_note": "synced_through_commit is the LOGICAL cursor: the upstream commit through which evolution-upstream-sync has ACCOUNTED for every commit (applied OR deferred). Each run processes the next <=25 commits AFTER it (oldest-first) and advances it — so nothing in the window is ever silently skipped. Seeded to the merge-base of our main and upstream/main (the honest contiguous synced point). synced_through_tag/date = newest upstream release tag that is an ancestor of the cursor (mirrored into __release_date__ for the banner); they advance ONLY when the cursor crosses a new tag. deferred[] records commits evaluated but not applied (conflict/irrelevant) with reasons, for owner review.",
   "release_sync": {
     "mode": "release-track",
     "integrated_tag": "v2026.9.24",
@@ -59,7 +59,7 @@
         "residual_risk": "no live Google consent round-trip performed; we pin google-auth-oauthlib 1.3.1 while upstream runs 1.5.0 with oauthlib 4.x, so upstream CI does not prove our pairing"
       },
       "deferred": {
-        "opentelemetry-api": "GHSA-mf5v-w3w3-f6cg (medium, affects <= 1.45.1); ours pinned 1.39.1 alongside opentelemetry-instrumentation 0.60b1 \u2014 needs a coordinated instrumentation-family move, not a patch bump"
+        "opentelemetry-api": "GHSA-mf5v-w3w3-f6cg (medium, affects <= 1.45.1); ours pinned 1.39.1 alongside opentelemetry-instrumentation 0.60b1 — needs a coordinated instrumentation-family move, not a patch bump"
       },
       "fixed_drift": "uv.lock absorbed pre-existing lock/pyproject drift: the hindsight-client exclude-newer exclusion was never locked, so uv lock --check FAILED on main before this change and passes after it"
     }
@@ -143,5 +143,65 @@
     "open_pr_state_at_run": "8 PRs open, all mergeable=MERGEABLE with SUCCESS/SKIPPED checks, none merged: #369 (state), #368 (pipe-to-shell launchers), #362 (redaction hardening, 44 commits), #324 (CDP metadata floor), #294 (dependency CVEs), #276 (plugin gate on websockets), #264 (revoked allowlist), #191 (v0.21.6 security). Four are security work with no path to main except an owner merge click - that is the outstanding exposure, not v0.23.1.",
     "report": "~/.hermes/evolution/upstream/2026-11-11.md",
     "_note": "v0.23.1 is NOT merged. integrated_tag deliberately stays v2026.9.24 and synced_through_commit is untouched: release-track assessments are recorded here, not in the incremental cursor."
+  },
+  "release_assessment_20261130": {
+    "release": "v0.23.5",
+    "assessed_at": "2026-11-30",
+    "release_published": "2026-11-28T03:20:13Z",
+    "new_published_release": false,
+    "marker_guard_v0_23_5_in_main": false,
+    "divergence_behind": 36580,
+    "divergence_ahead": 1753,
+    "full_merge_decision": "defer-full-merge",
+    "full_merge_conflicts": 326,
+    "full_merge_conflicts_measured": "2026-11-25",
+    "post_release_window": {
+      "range": "v0.23.5..upstream/main",
+      "commits": 617,
+      "new_since_previous_run": 132,
+      "previous_run_tip": "67b0134d3d2f0c3a777345899ef6a67793bded9a",
+      "files_changed": 381,
+      "files_present_in_this_tree": 216,
+      "tests_security_changed": 0
+    },
+    "advisories": {
+      "published": 1,
+      "ghsa": "GHSA-p22p-9ph6-gmrh",
+      "in_scope": false,
+      "new_since_previous_run": 0
+    },
+    "shipped": [
+      {
+        "pr": 478,
+        "repo": "Da-Mikey/hermes-agent-evolution",
+        "branch": "fix/upstream-sweep-20261130",
+        "commits": [
+          "a723add035",
+          "9fd66f1952"
+        ],
+        "verified": "gh pr view 478 -> OPEN/MERGEABLE, head 9fd66f1952, 4 files; control-first: both new tests FAIL on the unpatched tree and pass after",
+        "changes": [
+          "tools/fuzzy_match.py: cherry-pick of upstream b0f46378c9 (literal \\r/\\t no longer rewritten when only the match's absorbed CRLF/tab is evidence)",
+          "hermes_constants_scratch.py: the rule from upstream 844a42a7d7 applied surgically -- a deleted cwd orphans a process only when its whole top-level entry is gone"
+        ],
+        "dropped": [
+          "b0f46378c9's _detect_newline_literal_drift docstring hunk: that function does not exist in this tree",
+          "2 of 3 acceptance-test arms: they match only via upstream's whitespace_collapsed strategy, which this fork does not carry"
+        ]
+      }
+    ],
+    "assessed_not_applicable": {
+      "plugin_session_fork_family": "17ce5d9af2 aad77673e5 41ef6058d1 a735ea3a08 49a2af2742 -- agent/plugin_session_fork.py and detached_fork_origin() are absent from this tree",
+      "slash_folded_command_family": "fb0aa22402 a6e6b08e4b 4b5ae2acaa 5d15acdd3f f2b19fd37c 03f9d2aa0c 27d2d59691 fcf4a8ecf2 a3d5f87f01 -- this tree has no folded command names",
+      "credential_pool_agent_cli": "1ca3abd431 plus 11 fixes -- the agent-CLI pooling feature does not exist here",
+      "releases_appimage": "~30 commits -- no AppImage build here",
+      "pywinpty": "02ce6a3b19 -- Windows only",
+      "unsafe": "none -- tests/security/ changed zero times in the window"
+    },
+    "release_track_candidates": [
+      "353d5b8126 + 14f4f917ad: the whitespace_collapsed patch strategy. A FEATURE, not a fix -- it makes the patch tool accept hard-wrapped text it currently refuses. Take it with the next release merge, not as a backport."
+    ],
+    "state_note": "Recorded on the PR branch, not the live tree: it takes effect when #478 merges. The live tree's copy stays as it was so this run leaves the running install untouched.",
+    "report": "~/.hermes/evolution/upstream/2026-11-30.md"
   }
 }
