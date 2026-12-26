@@ -5,7 +5,7 @@
   "our_version": "0.16.0",
   "synced_at": "2026-06-13",
   "deferred": [],
-  "_note": "synced_through_commit is the LOGICAL cursor: the upstream commit through which evolution-upstream-sync has ACCOUNTED for every commit (applied OR deferred). Each run processes the next <=25 commits AFTER it (oldest-first) and advances it \u2014 so nothing in the window is ever silently skipped. Seeded to the merge-base of our main and upstream/main (the honest contiguous synced point). synced_through_tag/date = newest upstream release tag that is an ancestor of the cursor (mirrored into __release_date__ for the banner); they advance ONLY when the cursor crosses a new tag. deferred[] records commits evaluated but not applied (conflict/irrelevant) with reasons, for owner review.",
+  "_note": "synced_through_commit is the LOGICAL cursor: the upstream commit through which evolution-upstream-sync has ACCOUNTED for every commit (applied OR deferred). Each run processes the next <=25 commits AFTER it (oldest-first) and advances it — so nothing in the window is ever silently skipped. Seeded to the merge-base of our main and upstream/main (the honest contiguous synced point). synced_through_tag/date = newest upstream release tag that is an ancestor of the cursor (mirrored into __release_date__ for the banner); they advance ONLY when the cursor crosses a new tag. deferred[] records commits evaluated but not applied (conflict/irrelevant) with reasons, for owner review.",
   "release_sync": {
     "mode": "release-track",
     "integrated_tag": "v2026.9.24",
@@ -15,25 +15,17 @@
     "merged_at": "2026-09-29T17:47:15Z",
     "verified": "git merge-base --is-ancestor v2026.9.24 origin/main -> true; git rev-list --count main..v2026.9.24 = 0",
     "checked_at": "2026-10-01",
-    "last_assessed_tag": "v0.23.3",
-    "last_assessed_at": "2026-11-20",
+    "last_assessed_tag": "v0.23.6",
+    "last_assessed_at": "2026-12-02",
     "last_assessed_decision": "defer-full-merge",
-    "last_assessed_conflicting_files": 283,
-    "last_assessed_report": "~/.hermes/evolution/upstream/2026-11-20.md",
+    "last_assessed_conflicting_files": 336,
+    "last_assessed_report": "~/.hermes/evolution/upstream/2026-12-02.md",
     "open_security_backports": [
-      191,
-      264,
-      276,
-      294,
-      324,
-      362,
-      368,
-      408,
-      413,
-      422,
-      425
+      446,
+      458,
+      468
     ],
-    "_assessed_note": "v0.23.3 released 2026-11-20T00:34Z (1,657 non-merge commits / 3,948 files since v0.23.2). Merge trial measured 283 conflicting paths (up from 274 at v0.23.2); divergence 33,649 behind / 1,652 ahead -> full merge deferred, escalate to owner. Marker guard: v0.23.3 ancestor of fork/main = false. Advisory GHSA-p22p-9ph6-gmrh (high, Bot Desktop sandbox env) = NOT AFFECTED: our version 0.21.5 is below the affected floor 0.21.6 and tools/bot_desktop/sandbox_host.py does not exist in our tree. PR #425 shipped the profiles-aware _HERMES_HOME_DIR backport (profile config.yaml edits were ungated). OPEN GAP: five rounds of approval home-fold hardening (tools/approval_home_fold.py) are absent; 9/15 spec cases bypass, needs a spaced home to bite -- separate PR. synced_through_commit NOT advanced (release-track).",
+    "_assessed_note": "v0.23.6 published 2026-12-02T05:35:59Z (2,545 commits / 4,998 files since v0.23.5). Real `git merge --no-commit v0.23.6` trial on a worktree off origin/main e8227848a4: 336 conflicting paths over 23,305 changed paths (v0.23.5 measured 326; trend is +4% per release). Divergence 38,515 behind / 1,761 ahead -> full merge deferred, escalated to owner. Marker guard: v0.23.6 ancestor of fork/main = false; anchor v2026.9.24 still an ancestor = true. Advisory re-confirmed NOT AFFECTED two ways: our __version__ 0.21.5 is below the 0.21.6 floor, and tools/bot_desktop/sandbox_host.py is absent from the tree. Shipped a targeted backport instead: PR #494, hermes_cli/secret_prompt.py verbatim from v0.23.6 (f70091fba6 + 3c1976ba5c + e13cd95132 folded) — masked POSIX secret prompts typed key-sequence tails ('[A', 'OH', '[3~') into the secret; control-proven fail->pass. Open gap unchanged: five rounds of approval home-fold hardening (tools/approval_home_fold.py) absent. synced_through_commit NOT advanced (release-track).",
     "_note": "Release-track merges (upstream RELEASE TAGS merged into a sync/upstream-release-* branch + PR, owner-gated) are recorded HERE, not in synced_through_commit: the incremental 25-commit cursor is not advanced by release merges. Stale catchup_in_progress block removed 2026-10-01 (its PR #1641 merged 2026-08-04 and branch sync/upstream-catchup no longer exists on origin).",
     "dependency_backports": {
       "_note": "Targeted dependency security backports from UNRELEASED upstream main (a release-track merge cannot carry them). Each advisory is measured against our lockfiles, never inferred from upstream's diff.",
@@ -59,10 +51,74 @@
         "residual_risk": "no live Google consent round-trip performed; we pin google-auth-oauthlib 1.3.1 while upstream runs 1.5.0 with oauthlib 4.x, so upstream CI does not prove our pairing"
       },
       "deferred": {
-        "opentelemetry-api": "GHSA-mf5v-w3w3-f6cg (medium, affects <= 1.45.1); ours pinned 1.39.1 alongside opentelemetry-instrumentation 0.60b1 \u2014 needs a coordinated instrumentation-family move, not a patch bump"
+        "opentelemetry-api": "GHSA-mf5v-w3w3-f6cg (medium, affects <= 1.45.1); ours pinned 1.39.1 alongside opentelemetry-instrumentation 0.60b1 — needs a coordinated instrumentation-family move, not a patch bump"
       },
       "fixed_drift": "uv.lock absorbed pre-existing lock/pyproject drift: the hindsight-client exclude-newer exclusion was never locked, so uv lock --check FAILED on main before this change and passes after it"
-    }
+    },
+    "last_assessed_release_published": "2026-12-02T05:35:59Z",
+    "last_assessed_merge_trial": {
+      "tag": "v0.23.6",
+      "base": "e8227848a4b4bed6eaa721c365ad8bfa93415643",
+      "conflicting_paths": 336,
+      "changed_paths": 23305,
+      "measured_at": "2026-12-02",
+      "method": "git worktree add --detach <dir> origin/main; git merge --no-commit --no-ff v0.23.6; git merge --abort"
+    },
+    "last_assessed_backport": {
+      "pr": 494,
+      "branch": "fix/upstream-secret-prompt-keys-20261202",
+      "files": [
+        "hermes_cli/secret_prompt.py",
+        "tests/hermes_cli/test_secret_prompt.py"
+      ],
+      "upstream_commits": [
+        "f70091fba6",
+        "3c1976ba5c",
+        "e13cd95132"
+      ],
+      "verified": "10 passed test_secret_prompt.py; 309 passed/4 skipped across the 12 files grep-matched on the touched symbols; ruff clean; control proof reverts the wiring and the pty test fails"
+    },
+    "_open_security_backports_note": "Currently-open [SECURITY] PRs on the fork as of 2026-12-02, verified with `gh pr list --repo Da-Mikey/hermes-agent-evolution --state open`. The earlier entries (191..425) are merged or closed and were removed rather than left looking pending. Also open but not security-only: #478 (post-v0.23.5 correctness backport), #486 (WhatsApp LID launch home), #489, #490, #491, #492, #494.",
+    "advisories": [
+      {
+        "ghsa": "GHSA-8hwc-9vw4-p6q9",
+        "cve": null,
+        "severity": "high",
+        "cvss": 7.2,
+        "published": "2026-12-02T18:30:16Z",
+        "summary": "Messaging gateway: any allowed chat user could run host shell commands through /goal gate add",
+        "affected_range": ">= 0.20.1, < 0.21.1 (releases v2026.8.13 .. v2026.8.31); fixed in 0.21.1 (v2026.9.7)",
+        "verdict": "not-affected",
+        "verified_at": "2026-12-03",
+        "verified_against": "live code, not the version banner (our fork is not upstream 0.21.5 code)",
+        "evidence": [
+          "gateway/slash_commands_goals.py:45 defines authorize_gate(), injected into dispatch_goal_command; refuses when _resume_caller_is_admin() is false, incl. when no admin list is configured",
+          "hermes_cli/goal_command.py:114 -- gate-add only proceeds when authorize_gate() returns None",
+          "tests/gateway/test_goal_gate_access.py (the upstream spec for this fix) present and 5 passed",
+          "inherited from base v2026.9.24, which is after the v2026.9.7 fix"
+        ],
+        "control": "drove hermes_cli.goal_command.dispatch_goal_command with authorize_gate=lambda: None (pre-fix gateway behaviour): add_gate WAS called with a marker filename 'touch <scratch>/host-in-the-shell' -> the green test provably depends on the guard, so the instrument can fail",
+        "residual_risk": "hermes_cli/goals.py:382 still runs gate commands with subprocess.run(shell=True) in the gateway process -- intended for a configured admin, which is the only remaining way to store a gate",
+        "operational_note": "no allow_admin_from / group_allow_admin_from exists in ~/.hermes/config.yaml, so /goal gate add from a messaging platform is refused for EVERY sender including the owner. Security-correct; the feature is simply unavailable until an admin id is configured. Configuring it grants host-shell rights to a chat identity -- owner's call, deliberately not set by this run.",
+        "report": "~/.hermes/evolution/upstream/2026-12-03.md"
+      },
+      {
+        "ghsa": "GHSA-p22p-9ph6-gmrh",
+        "severity": "high",
+        "published": "2026-11-19T15:18:44Z",
+        "summary": "Bot Desktop screen env file from the terminal backend sets arbitrary environment variables for agent-machine processes",
+        "affected_range": ">= 0.21.6, < 0.23.2",
+        "verdict": "not-affected",
+        "verified_at": "2026-12-02",
+        "evidence": [
+          "our hermes_cli.__version__ 0.21.5 is below the affected floor 0.21.6",
+          "tools/bot_desktop/sandbox_host.py (the module concerned) does not exist in this tree"
+        ],
+        "note": "carried from the 2026-12-02 run, which re-confirmed both routes live; not re-measured 2026-12-03 (no tree change since)"
+      }
+    ],
+    "advisories_checked_at": "2026-12-04",
+    "advisories_source": "gh api repos/nousresearch/hermes-agent/security-advisories"
   },
   "release_assessment_20261108": {
     "latest_release_checked": "v0.23.0",
@@ -143,5 +199,77 @@
     "open_pr_state_at_run": "8 PRs open, all mergeable=MERGEABLE with SUCCESS/SKIPPED checks, none merged: #369 (state), #368 (pipe-to-shell launchers), #362 (redaction hardening, 44 commits), #324 (CDP metadata floor), #294 (dependency CVEs), #276 (plugin gate on websockets), #264 (revoked allowlist), #191 (v0.21.6 security). Four are security work with no path to main except an owner merge click - that is the outstanding exposure, not v0.23.1.",
     "report": "~/.hermes/evolution/upstream/2026-11-11.md",
     "_note": "v0.23.1 is NOT merged. integrated_tag deliberately stays v2026.9.24 and synced_through_commit is untouched: release-track assessments are recorded here, not in the incremental cursor."
+  },
+  "release_assessment_20261204": {
+    "latest_release_checked": "v0.23.6",
+    "published_at": "2026-12-02T05:35:59Z",
+    "run_date": "2026-12-04",
+    "marker_guard": "git merge-base --is-ancestor v0.23.6 origin/main -> FALSE (not integrated). Anchor v2026.9.24 ancestor of origin/main -> TRUE (last integrated release intact).",
+    "release_position": "No new release: gh release list --limit 12 returns v0.23.6 as Latest; everything newer is a canary pre-release. Decision unchanged: defer-full-merge on the 336 conflicting paths measured 2026-12-02. Not re-measured today because the tag did not move and the number could only be re-derived from the same inputs. Being behind unreleased upstream/main churn is normal weather under release-tracking, not a backlog to drain.",
+    "divergence": {
+      "behind_upstream_main": 40147,
+      "ahead_of_upstream_main": 1768,
+      "note": "measured this run, not carried"
+    },
+    "window": {
+      "base": "67b0134d3d2f0c3a777345899ef6a67793bded9a (previous run's boundary)",
+      "commits": 3699,
+      "severity_candidates_triaged": 1035,
+      "within_drift_40": 21,
+      "method": "evolution/scripts/drift_triage.py, drift = changed lines between our file and the picked commit's parent; DRIFT_REPO pointed at the install tree read-only, no checkout"
+    },
+    "new_candidates_this_run": [
+      {
+        "sha": "71c5b06913",
+        "summary": "fix(auth): an existing shared auth.lock is always the one taken",
+        "drift": 25,
+        "verdict": "inapplicable",
+        "reason": "hermes_cli/auth_store_paths.py does not exist in this fork (our lock is hermes_cli/auth.py:652, auth_path.with_suffix('.lock'), with no realpath resolution). The bug needs two homes whose auth.json links one shared store; measured on the live host 2026-12-04, all five auth.json files (root plus the athena/devyn/hestia/odysseus profiles) are real files, none symlinked. No shape here for the split-lock path."
+      },
+      {
+        "sha": "b70a0d888c",
+        "summary": "fix(auth): the read-only lock fallback reads with utf-8-sig",
+        "drift": 39,
+        "verdict": "inapplicable",
+        "reason": "Same absent module. The commit message itself states behaviour is unchanged (a Windows BOM lint), so there is nothing to carry even if the module existed."
+      }
+    ],
+    "deferred_approval_cluster": {
+      "commits": ["817088ebc3", "d6b0e09a90", "e15138bfc4", "ceb18d1dba", "34badea02b", "34a314972c"],
+      "what": "Upstream refuses remote repo writes in turns nobody is attending, and threads a -q turn-lineage stamp through the approval gate.",
+      "verdict": "defer - rides with the full merge",
+      "reason": "Architecturally absent, not merely drifted: there is no approval/ package in this fork (ours is tools/approval.py + tools/approval_context.py) and agent/turn_lineage.py does not exist. Measured drift on the shared files that do exist is 1,585-1,615 lines on approval/gate.py alone.",
+      "owner_note": "Adopting upstream's rule wholesale would also refuse the pushes this very job makes every run, so a merge would need a carve-out for scheduled jobs. Recorded so a future run does not 'fix' it blind."
+    },
+    "unverified_followup": {
+      "commit": "51be53e652",
+      "summary": "docs(security): say which quotes the quoted-word pass keeps under approvals.deny",
+      "status": "NOT verified this run",
+      "reason": "Documentation only; the code fix it documents was not located inside this window, so no claim is made about whether this fork has the same quoted-word behaviour. Named rather than dropped."
+    },
+    "dependency_advisories_measured": {
+      "method": "GitHub advisory ranges (gh api advisories/<ghsa>) compared against the versions actually resolved in our three lockfiles, never inferred from upstream's diff",
+      "shipped_pr": 515,
+      "branch": "fix/security-deps-dompurify-tar-20261204",
+      "commit": "39a32a6fe6",
+      "bumped": {
+        "dompurify": "3.4.13 -> 3.5.0 (GHSA-hrxw-jjj6-2g2j high, patched 3.5.0; also GHSA-qm7q-q8h9-jg8q medium, patched 3.4.18)",
+        "tar": "7.5.22 -> 7.5.24 (GHSA-ph3c-p786-j4rp high, patched 7.5.24)"
+      },
+      "verified": "differential smoke: all four call-site option sets (svg USE_PROFILES, svgFilters, local-preview WHOLE_DOCUMENT+FORBID_TAGS/FORBID_ATTR) byte-identical on 3.4.13 and 3.5.0 (hash 50c8d3c63f1bfea5) - proves no regression, does NOT prove the advisory was live here; PAYLOAD SET DID NOT DISTINGUISH THE VERSIONS and is reported as such. npm ci --dry-run green at root (1346 pkgs) and website (1388). lock/manifest sync checker IN SYNC, and proven to FAIL on a mutated lock copy.",
+      "not_taken": {
+        "cross-spawn 7.0.6": "CVE-2026-137199 critical, but the injection is Windows batch spawning and this host is Linux - present, not reachable",
+        "ws 8.21.1 / 8.21.3 / 7.5.12": "GHSA-37g9-w4hg-h9qr high; transitive, no manifest declares it (a correct override differs per major: 7.x -> 7.5.14, 8.x -> 8.23.0), and the DoS is pong-driven against a WS server we do not expose",
+        "semver/glob/react-router/terser/http-proxy-middleware": "our pinned majors fall outside the advisory ranges, checked per package"
+      },
+      "residual_risk": "the dompurify fix is preventive: our call sites never set SAFE_FOR_TEMPLATES, the flag the advisory names. tar is devOptional in the runtime graph, so it is a pack/build-time dependency, not a serving path."
+    },
+    "shipped_this_run": {
+      "pr": 515,
+      "commit": "39a32a6fe6",
+      "files": "5 (3 manifests, 2 locks), 15 changed lines",
+      "ci": "not yet run at the time of writing; branch pushed, PR opened, merge owner-gated"
+    },
+    "_note": "v0.23.6 is NOT merged. integrated_tag deliberately stays v2026.9.24 and synced_through_commit is untouched (298bb93d39): release-track work is recorded here, not in the incremental cursor."
   }
 }
