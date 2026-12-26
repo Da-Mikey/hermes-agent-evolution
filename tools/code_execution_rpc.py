@@ -30,11 +30,13 @@ def _default_dispatch(task_id):
     return lambda tool_name, tool_args: handle_function_call(tool_name, tool_args, task_id=task_id)
 
 
-def _rpc_token_ok(request: dict, rpc_token: str) -> bool:
+def _rpc_token_ok(request: object, rpc_token: str) -> bool:
     """Constant-time token check; an empty server token fails closed. Compared as bytes:
-    compare_digest raises TypeError on a non-ASCII str, and the token is script-supplied JSON."""
-    return bool(rpc_token) and secrets.compare_digest(
-        str(request.get("token") or "").encode(), rpc_token.encode()
+    compare_digest raises TypeError on a non-ASCII str, and the token is script-supplied JSON.
+    Never raises: the request is whatever JSON the sender wrote, so one that is not an object is
+    refused, and a token no UTF-8 text encodes (a lone surrogate) is compared in escaped form."""
+    return bool(rpc_token) and isinstance(request, dict) and secrets.compare_digest(
+        str(request.get("token") or "").encode("utf-8", "backslashreplace"), rpc_token.encode()
     )
 
 
@@ -169,7 +171,11 @@ def _rpc_poll_loop(env, rpc_dir: str, task_id: str, tool_call_log: list, tool_ca
                 # Write the response atomically (tmp + rename) via echo piping —
                 # Modal doesn't reliably deliver stdin_data to chained commands.
                 quoted_res_file = shlex.quote(f"{rpc_dir}/res_{request.get('seq', 0):06d}")
-                encoded_result = base64.b64encode(tool_result.encode("utf-8")).decode("ascii")
+                # Lone surrogates (surrogate-escaped text) become JSON \uXXXX escapes; a strict
+                # encode would raise and leave the request in place, replaying the tool call
+                # every poll cycle. (Backport of upstream efc26e7a5e5, adapted to our echo pipe.)
+                escaped_result = tool_result.encode("utf-8", "backslashreplace").decode("utf-8")
+                encoded_result = base64.b64encode(escaped_result.encode("utf-8")).decode("ascii")
                 env.execute(
                     f"echo '{encoded_result}' | base64 -d > {quoted_res_file}.tmp"
                     f" && mv {quoted_res_file}.tmp {quoted_res_file}",
