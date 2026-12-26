@@ -716,6 +716,40 @@ class TestVerifySession:
 # ---------------------------------------------------------------------------
 
 
+class TestRevokeSessionTransport:
+    def _provider(self):
+        return oidc_plugin.SelfHostedOIDCProvider(issuer=_ISSUER, client_id=_CLIENT_ID)
+
+    def _mock_get(self, status_code, body):
+        resp = MagicMock(spec=httpx.Response)
+        resp.status_code = status_code
+        resp.url = httpx.URL(f"{_ISSUER}/.well-known/openid-configuration")
+        resp.json = MagicMock(return_value=body)
+        resp.text = json.dumps(body)
+        resp.headers = {"content-type": "application/json"}
+        return resp
+
+    @pytest.mark.parametrize("endpoint, expected", [
+        ("http://auth.example.com/revoke", False),
+        ("http://[", False),
+        ("", False),
+        ("https://auth.example.com/revoke", True),
+        ("http://127.0.0.1/revoke", True),
+    ])
+    def test_optional_revocation_transport(self, endpoint, expected):
+        """The optional revocation_endpoint gets the same https-or-loopback rule as the
+        discovery endpoints — a plaintext endpoint must not receive the refresh token."""
+        provider = self._provider()
+        doc = dict(_DISCOVERY_DOC, revocation_endpoint=endpoint)
+        with patch("plugins.dashboard_auth.self_hosted.httpx.get",
+                   return_value=self._mock_get(200, doc)), \
+             patch("plugins.dashboard_auth.self_hosted.httpx.post") as post:
+            provider.revoke_session(refresh_token="refresh-token-placeholder")
+        if expected:
+            post.assert_called_once()
+            assert post.call_args.args[0] == endpoint
+        else:
+            post.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
