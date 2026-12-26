@@ -458,3 +458,47 @@ def test_git_branch_decodes_utf8_under_a_gbk_default_codec(tmp_path, monkeypatch
     monkeypatch.setattr(subprocess, "_text_encoding", lambda: "gbk")
 
     assert _rt_files._fs_git_branch(str(tmp_path)) == branch
+
+
+@pytest.mark.require_symlinks
+def test_managed_writes_refuse_a_dangling_symlink_whose_target_is_outside_the_root(
+    forced_files_client, tmp_path
+):
+    """A dangling link does not exist, so containment must judge where a write publishes.
+
+    ``_resolve_managed_path`` used to take the missing-file branch for a dangling
+    link and judge the link's own in-root name; the write then followed the link
+    and created the target outside the locked root.
+    """
+    client, root = forced_files_client
+    root.mkdir(parents=True, exist_ok=True)
+    outside = tmp_path / "outside-secret.txt"
+    link = root / "draft.txt"
+    link.symlink_to(outside)
+
+    saved = client.post(
+        "/api/files/upload",
+        json={
+            "path": str(link),
+            "data_url": "data:text/plain;base64,aGVsbG8=",
+            "overwrite": True,
+        },
+    )
+    assert saved.status_code == 403
+    assert not outside.exists()
+    assert link.is_symlink()
+
+    inside = root / "created.txt"
+    alias = root / "alias.txt"
+    alias.symlink_to(inside)
+    created = client.post(
+        "/api/files/upload",
+        json={
+            "path": str(alias),
+            "data_url": "data:text/plain;base64,aGVsbG8=",
+            "overwrite": True,
+        },
+    )
+    assert created.status_code == 200
+    assert inside.read_text() == "hello"
+    assert alias.is_symlink()

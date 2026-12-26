@@ -15,6 +15,7 @@ import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 
 SKILL_DIR = (
     Path(__file__).resolve().parents[2]
@@ -120,15 +121,28 @@ def test_refresh_dead_no_refresh_token(tmp_path):
     out, _ = _run_main(mod, tokens_dir, ["stripe"], [_init_revoked_error()])
     assert "BRANCH=REFRESH_DEAD" in out
 
-
-
-
-
-
-
-
-
-
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX permission bits")
+def test_refresh_write_is_private_without_post_write_chmod(tmp_path):
+    mod = load_module()
+    tokens_dir = tmp_path / "mcp-tokens"
+    _write_token_files(tokens_dir)
+    args = ["stripe", "--write", "--token-endpoint", "https://mcp.example.com/token"]
+    responses = [
+        _init_revoked_error(),
+        FakeResponse(200, b'{"access_token":"at-new","refresh_token":"rt-new"}'),
+        FakeResponse(200, _init_ok_body()),
+    ]
+    # A later chmod must not hide the permissions used at creation.
+    previous = mod.os.umask(0o022)
+    try:
+        with patch.object(mod.os, "chmod"):
+            _run_main(mod, tokens_dir, args, responses)
+    finally:
+        mod.os.umask(previous)
+    target = tokens_dir / "stripe.json"
+    assert target.stat().st_mode & 0o777 == 0o600
+    saved = json.loads(target.read_text())
+    assert (saved["access_token"], saved["refresh_token"]) == ("at-new", "rt-new")
 
 
 def test_requests_send_httpx_user_agent(tmp_path):
