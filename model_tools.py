@@ -945,6 +945,34 @@ def handle_function_call(
                                   **asdict(ids), middleware_trace=list(trace), **extra)
         return result
 
+    def _emit_blocked(result: Any, error_type: str, error_message: str) -> Any:
+        """Record a refused call in the audit trail, then emit post_tool_call.
+
+        #680 — the pre-dispatch guard, the circuit breaker and the argument
+        contract all return before the post-execution audit block, so a
+        blocked call used to leave no trail record at all: an episode that
+        failed because something refused it read the same as one that simply
+        errored. One ``event_type="action"`` record with ``status="blocked"``
+        per refusal, the error type in metadata. Fail-open: an audit write
+        error must never block or change the refusal itself.
+        """
+        try:
+            from agent.audit_trail import is_audit_enabled, record_event
+
+            if is_audit_enabled() and function_name != "delegate_task":
+                record_event(
+                    event_type="action",
+                    session_id=ids.session_id or ids.task_id or "default",
+                    task_id=ids.task_id,
+                    tool_name=function_name,
+                    inputs=function_args,
+                    status="blocked",
+                    metadata={"error_type": error_type, "error_message": error_message},
+                )
+        except Exception:
+            logger.debug("Audit trail blocked-call record failed", exc_info=True)
+        return _emit(result, status="blocked", error_type=error_type, error_message=error_message)
+
     # Tool Search bridge: tool_search / tool_describe are catalog reads handled
     # inline; tool_call is unwrapped so every downstream hook (pre/post, edit
     # approval, guardrails) sees the real tool name, never the bridge.
@@ -986,7 +1014,7 @@ def handle_function_call(
         function_args, blocked = _pre_dispatch_guards(function_name, function_args, skip_pre_tool_call_hook, ids, trace)
         if blocked is not None:
             result, error_type, error_message = blocked
-            return _emit(result, status="blocked", error_type=error_type, error_message=error_message)
+            return _emit_blocked(result, error_type, error_message)
 
         # Circuit-breaker gate: if this tool has tripped its per-tool breaker
         # (N consecutive failures), refuse the call and return a diagnostic
@@ -1012,7 +1040,7 @@ def handle_function_call(
                     f"the breaker closes."
                 )
                 result = json.dumps({"error": _breaker_msg}, ensure_ascii=False)
-                return _emit(result, status="blocked", error_type="circuit_breaker", error_message=_breaker_msg)
+                return _emit_blocked(result, "circuit_breaker", _breaker_msg)
         except Exception as _cb_err:
             logger.debug("circuit breaker check error: %s", _cb_err)
 
@@ -1040,12 +1068,7 @@ def handle_function_call(
                 if not _contract_outcome.ok:
                     _contract_error = _contract_outcome.error_message()
                     result = json.dumps({"error": _contract_error}, ensure_ascii=False)
-                    return _emit(
-                        result,
-                        status="blocked",
-                        error_type="arg_contract_violation",
-                        error_message=_contract_error,
-                    )
+                    return _emit_blocked(result, "arg_contract_violation", _contract_error)
         except Exception as _contract_exc:
             logger.debug("Tool-argument contract check error: %s", _contract_exc)
 
