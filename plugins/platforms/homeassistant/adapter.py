@@ -350,12 +350,19 @@ class HomeAssistantAdapter(BasePlatformAdapter):
         entity_id: str = event_data.get("entity_id", "")
         if not entity_id or not self._passes_filters(entity_id):
             return
+        old_state = event_data.get("old_state", {})
+        new_state = event_data.get("new_state", {})
+        # First-sighting guard: HA fires state_changed with a null old_state
+        # (or an 'unknown' placeholder) when an entity first appears — the
+        # unknown -> off / "cleared (was cleared)" burst for every watched
+        # entity on each HA restart.  That is not a transition; drop it before
+        # it starts the cooldown or costs an LLM turn.
+        if not old_state or old_state.get("state") in (None, "", "unknown"):
+            return
         now = time.time()
         if (now - self._last_event_time.get(entity_id, 0)) < self._cooldown_seconds:
             return
         self._last_event_time[entity_id] = now
-        old_state = event_data.get("old_state", {})
-        new_state = event_data.get("new_state", {})
         message = self._format_state_change(entity_id, old_state, new_state)
         if not message:
             return
