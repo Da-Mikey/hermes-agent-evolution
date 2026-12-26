@@ -7,8 +7,10 @@ wrappers (git/gh can block).
 """
 
 import asyncio
+import os
 import shutil
 import time
+from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException
@@ -16,6 +18,7 @@ from fastapi import APIRouter, HTTPException
 from hermes_cli import web_git as _web_git
 from hermes_cli._subprocess_compat import bounded_probe_run
 from hermes_cli.web_deps import late
+from hermes_cli.web_routers.files import _is_sensitive_path
 from hermes_cli.web_server_files import _fs_path
 from hermes_cli.web_models import (
     GitBranchSwitchBody,
@@ -125,16 +128,38 @@ async def git_review_list_route(path: str, scope: str = "uncommitted", base: Opt
     return await _git_op(_web_git.review_list, _git_path(path), scope, base)
 
 
+def _within(target: Path, root: Path) -> bool:
+    return Path(os.path.normcase(target)).is_relative_to(os.path.normcase(root))
+
+
+def _diff_target(file: str, cwd: str) -> str:
+    """A diff reads the file, so it follows the /api/fs read policy for credential paths and
+    stays inside the repository holding ``cwd`` (``cwd`` itself off a repo). ``_fs_path``
+    resolves symlinks, so an in-repo link to a file outside the repository is refused too."""
+    target = _fs_path(file, cwd=cwd)
+    if _is_sensitive_path(target):
+        raise HTTPException(status_code=403, detail="Access to sensitive files is not allowed")
+    root = Path(_web_git.repo_root(cwd) or cwd).resolve()
+    if not _within(target, root):
+        raise HTTPException(status_code=403, detail="Path is outside the repository")
+    return str(target)
+
+
 @router.get("/api/git/review/diff")
 async def git_review_diff_route(
     path: str, file: str, scope: str = "uncommitted", base: Optional[str] = None, staged: bool = False
 ):
-    return {"diff": await _git_op(_web_git.review_diff, _git_path(path), file, scope, base, staged)}
+    cwd = _git_path(path)
+    # Off the event loop: resolving the repo root shells out to git.
+    target = await asyncio.to_thread(_diff_target, file, cwd)
+    return {"diff": await _git_op(_web_git.review_diff, cwd, target, scope, base, staged)}
 
 
 @router.get("/api/git/file-diff")
 async def git_file_diff_route(path: str, file: str):
-    return {"diff": await _git_op(_web_git.file_diff_vs_head, _git_path(path), file)}
+    cwd = _git_path(path)
+    target = await asyncio.to_thread(_diff_target, file, cwd)
+    return {"diff": await _git_op(_web_git.file_diff_vs_head, cwd, target)}
 
 
 @router.get("/api/git/review/commit-context")
