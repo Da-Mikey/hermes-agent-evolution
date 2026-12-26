@@ -101,7 +101,7 @@ class AuditEvent:
     target: Optional[str] = None
     artifact_refs: List[str] = field(default_factory=list)
     validation_refs: List[str] = field(default_factory=list)
-    status: str = "success"  # "success", "failure", "denied", "interrupted"
+    status: str = "success"  # "success", "failure", "denied", "interrupted", "blocked"
     metadata: Dict[str, Any] = field(default_factory=dict)
     ts: int = field(default_factory=lambda: int(time.time()))
 
@@ -548,6 +548,7 @@ def reconstruct_run(session_id: str, *, path: Optional[Path] = None) -> Dict[str
     successful_ops = 0
     failed_ops = 0
     denied_ops = 0
+    blocked_ops = 0
 
     for e in events:
         p = e["payload"]
@@ -579,6 +580,11 @@ def reconstruct_run(session_id: str, *, path: Optional[Path] = None) -> Dict[str
             failed_ops += 1
         elif status == "denied":
             denied_ops += 1
+        elif status == "blocked":
+            # #680 — a refused tool call (pre-dispatch guard, circuit breaker,
+            # arg contract). Counted separately and NOT folded into total_ops,
+            # so success_rate keeps its pre-#680 meaning.
+            blocked_ops += 1
 
     total_ops = successful_ops + failed_ops + denied_ops
     success_rate = (successful_ops / total_ops) if total_ops > 0 else 1.0
@@ -601,6 +607,7 @@ def reconstruct_run(session_id: str, *, path: Optional[Path] = None) -> Dict[str
             "successful_ops": successful_ops,
             "failed_ops": failed_ops,
             "denied_ops": denied_ops,
+            "blocked_ops": blocked_ops,
             "success_rate": round(success_rate, 4),
         },
     }
