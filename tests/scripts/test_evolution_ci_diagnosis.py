@@ -975,3 +975,80 @@ class TestRepoUnderDiagnosis:
         )
         assert proc.returncode == 0, proc.stderr[-500:]
         assert proc.stdout.strip() == "someone/elsewhere"
+
+
+class TestTransientNetworkFailure:
+    """A connection drop must not kill the whole cron run.
+
+    2026-12-27 07:12: the daily job exited 1 with an unhandled
+    ``http.client.RemoteDisconnected`` from ``_make_request``. ``urlopen`` raises
+    ``RemoteDisconnected`` (an ``HTTPException``), which was neither an
+    ``HTTPError`` nor a ``URLError``, so it escaped the handler and aborted the
+    run before a single PR was inspected.
+    """
+
+    def _patch_urlopen(self, monkeypatch, outcomes):
+        calls = {"n": 0}
+
+        class _Resp:
+            status = 200
+
+            def read(self):
+                return b'[{"number": 1}]'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(request, timeout=60):
+            calls["n"] += 1
+            outcome = outcomes[min(calls["n"] - 1, len(outcomes) - 1)]
+            if outcome is None:
+                return _Resp()
+            raise outcome
+
+        monkeypatch.setattr(diag.urllib.request, "urlopen", fake_urlopen)
+        monkeypatch.setattr(diag.time, "sleep", lambda _s: None)
+        return calls
+
+    def test_remote_disconnected_retries_then_succeeds(self, monkeypatch):
+        calls = self._patch_urlopen(
+            monkeypatch,
+            [diag.http.client.RemoteDisconnected("Remote end closed connection"), None],
+        )
+        status, body = diag._make_request("https://api.github.com/x", "tok")
+        assert (status, body) == (200, '[{"number": 1}]')
+        assert calls["n"] == 2
+
+    def test_persistent_drop_returns_zero_after_attempts_not_raise(self, monkeypatch):
+        calls = self._patch_urlopen(
+            monkeypatch,
+            [ConnectionResetError("reset")],
+        )
+        status, body = diag._make_request("https://api.github.com/x", "tok")
+        assert (status, body) == (0, "")
+        assert calls["n"] == diag._REQUEST_ATTEMPTS
+
+    def test_client_error_is_not_retried(self, monkeypatch):
+        err = diag.urllib.error.HTTPError(
+            "https://api.github.com/x", 404, "Not Found", {}, None
+        )
+        calls = self._patch_urlopen(monkeypatch, [err])
+        status, _body = diag._make_request("https://api.github.com/x", "tok")
+        assert status == 404
+        assert calls["n"] == 1
+
+    def test_control_remote_disconnected_escapes_a_bare_urlopen(self, monkeypatch):
+        """CONTROL: the exception class really was outside the old handlers."""
+        def boom(request, timeout=60):
+            raise diag.http.client.RemoteDisconnected("Remote end closed connection")
+
+        monkeypatch.setattr(diag.urllib.request, "urlopen", boom)
+        import urllib.request as _u
+
+        req = _u.Request("https://api.github.com/x")
+        with pytest.raises(diag.http.client.RemoteDisconnected):
+            diag.urllib.request.urlopen(req, timeout=60)
+        assert not issubclass(diag.http.client.RemoteDisconnected, diag.urllib.error.URLError)
