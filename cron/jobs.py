@@ -1487,12 +1487,13 @@ def _advance_schedule_by_steps(
 
 # --- Ticker heartbeat (liveness signal for `hermes cron status`) ---
 
-def _write_marker(name: str, text: str, tmp_prefix: str) -> None:
+def _write_marker(name: str, text: str, tmp_prefix: str, *, fsync: bool = True) -> None:
     """Atomic (never torn) best-effort marker write; failures swallowed so markers never break the
     tick."""
     try:
         ensure_dirs()
-        atomic_write_text(_current_cron_store().cron_dir / name, text, tmp_prefix=tmp_prefix, mode=0o600)
+        atomic_write_text(_current_cron_store().cron_dir / name, text, tmp_prefix=tmp_prefix, mode=0o600,
+                          fsync=fsync)
     except Exception:
         pass
 
@@ -1509,9 +1510,9 @@ def record_ticker_heartbeat(success: bool = False) -> None:
     Resolution uses ``_current_cron_store()`` so the heartbeat is correctly scoped to the active profile's
     store — critical under multiplex_profiles where each profile needs its own liveness signal (#69377).
     """
-    _write_marker("ticker_heartbeat", str(time.time()), ".hb_")
+    _write_marker("ticker_heartbeat", str(time.time()), ".hb_", fsync=False)
     if success:
-        _write_marker("ticker_last_success", str(time.time()), ".hb_")
+        _write_marker("ticker_last_success", str(time.time()), ".hb_", fsync=False)
 
 
 def _epoch_file_age(name: str) -> Optional[float]:
