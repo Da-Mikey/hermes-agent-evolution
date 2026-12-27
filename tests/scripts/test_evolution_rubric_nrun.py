@@ -26,8 +26,29 @@ from evolution_rubric_judge import (  # noqa: E402
     aggregate_scorecards,
     compute_reliability,
     load_rubric_config,
+    pass_hat_k,
     run_scored_evaluations,
 )
+
+
+# ── unbiased pass@k estimator (P038) ──────────────────────────────────
+
+
+def test_pass_hat_k_unbiased_hypergeometric() -> None:
+    # n=10, c=5, k=2: 1 - C(5,2)/C(10,2) = 1 - 10/45 = 0.7778.
+    # The old plug-in binomial P(X >= 2) read 0.989 for the same fixture.
+    assert pass_hat_k(10, 5, 2) == pytest.approx(1 - 10 / 45, abs=1e-9)
+    assert pass_hat_k(10, 5, 1) == pytest.approx(0.5, abs=1e-9)
+    assert pass_hat_k(3, 2, 1) == pytest.approx(2 / 3, abs=1e-9)
+
+
+def test_pass_hat_k_edge_cases() -> None:
+    assert pass_hat_k(3, 2, 2) == 1.0  # n-c=1 < k=2 → cannot draw 2 failures
+    assert pass_hat_k(3, 0, 2) == 0.0  # no successes
+    assert pass_hat_k(3, 3, 2) == 1.0  # all successes
+    assert pass_hat_k(2, 1, 3) == 0.0  # k > n → cannot draw
+    assert pass_hat_k(0, 0, 1) == 0.0  # no runs
+    assert pass_hat_k(4, 1, 0) == 1.0  # k <= 0 keeps the old contract
 
 
 # ── mean / stddev / pass@k math on deterministic fixture scores ───────
@@ -44,15 +65,30 @@ def test_compute_reliability_math_on_fixture_scores() -> None:
     assert rel["n_runs"] == 3
     assert rel["mean_score"] == 60.0
     assert rel["stddev"] == pytest.approx(21.6, abs=0.05)
-    # 2 of 3 runs succeed (>= 50) → p = 2/3; pass@1 = 1 - (1/3)^3 = 26/27
-    assert rel["pass_at_k"] == pytest.approx(26 / 27, abs=0.001)
+    # 2 of 3 runs succeed (>= 50) → unbiased pass@1 = c/n = 2/3
+    assert rel["pass_at_k"] == pytest.approx(2 / 3, abs=0.001)
+    assert rel["n"] == 3
+    assert rel["degenerate"] is False
     assert rel["unreliable"] is True
 
 
 def test_compute_reliability_pass_at_k_general_k() -> None:
-    # Same fixture, pass@2: P(X >= 2) for X ~ Binomial(3, 2/3) = 20/27
+    # Same fixture, pass@2: 1 - C(1,2)/C(3,2) = 1.0 — only one failure exists,
+    # so any draw of 2 runs contains a success.
     rel = compute_reliability([90.0, 50.0, 40.0], pass_at_k=2, success_threshold=50.0)
-    assert rel["pass_at_k"] == pytest.approx(20 / 27, abs=0.001)
+    assert rel["pass_at_k"] == pytest.approx(1.0, abs=0.001)
+
+
+def test_compute_reliability_degenerate_flag() -> None:
+    # All n runs agree (c in {0, n}) → estimate pinned at 0.0 / 1.0.
+    all_pass = compute_reliability([70.0, 70.0, 70.0], success_threshold=50.0)
+    assert all_pass["degenerate"] is True
+    assert all_pass["pass_at_k"] == 1.0
+    all_fail = compute_reliability([10.0, 20.0, 30.0], success_threshold=50.0)
+    assert all_fail["degenerate"] is True
+    assert all_fail["pass_at_k"] == 0.0
+    mixed = compute_reliability([90.0, 10.0], success_threshold=50.0)
+    assert mixed["degenerate"] is False
 
 
 def test_compute_reliability_constant_scores_zero_stddev() -> None:
@@ -60,6 +96,7 @@ def test_compute_reliability_constant_scores_zero_stddev() -> None:
     assert rel["mean_score"] == 70.0
     assert rel["stddev"] == 0.0
     assert rel["pass_at_k"] == 1.0  # every run succeeds
+    assert rel["degenerate"] is True
     assert rel["unreliable"] is False
 
 
@@ -69,7 +106,7 @@ def test_compute_reliability_population_stddev_not_sample() -> None:
     rel = compute_reliability([0.0, 100.0], pass_at_k=1, success_threshold=50.0)
     assert rel["mean_score"] == 50.0
     assert rel["stddev"] == 50.0
-    assert rel["pass_at_k"] == pytest.approx(0.75, abs=0.001)  # 1 - (1/2)^2
+    assert rel["pass_at_k"] == pytest.approx(0.5, abs=0.001)  # c/n = 1/2
 
 
 def test_compute_reliability_single_run() -> None:
@@ -77,6 +114,7 @@ def test_compute_reliability_single_run() -> None:
     assert rel["mean_score"] == 64.2
     assert rel["stddev"] == 0.0
     assert rel["pass_at_k"] == 1.0
+    assert rel["degenerate"] is True
     assert rel["unreliable"] is False
 
 
@@ -87,6 +125,8 @@ def test_compute_reliability_empty_scores() -> None:
         "mean_score": 0.0,
         "stddev": 0.0,
         "pass_at_k": 0.0,
+        "n": 0,
+        "degenerate": True,
         "unreliable": False,
     }
 
@@ -251,6 +291,8 @@ def test_aggregate_scorecards_n_runs_one_preserves_legacy_fields() -> None:
     assert out["mean_score"] == 64.2
     assert out["stddev"] == 0.0
     assert out["pass_at_k"] == 1.0
+    assert out["n"] == 1
+    assert out["degenerate"] is True
     assert out["unreliable"] is False
     assert out["run_scores"] == [64.2]
 
@@ -375,7 +417,7 @@ def test_run_scored_evaluations_aggregates_stochastic_grader(tmp_path: Path) -> 
     # Scores [50, 60, 70]: mean 60.0, stddev ≈ 8.16, 2/3 succeed
     assert out["mean_score"] == 60.0
     assert out["stddev"] == pytest.approx(8.2, abs=0.05)
-    assert out["pass_at_k"] == pytest.approx(1 - (1 / 3) ** 3, abs=0.001)
+    assert out["pass_at_k"] == pytest.approx(2 / 3, abs=0.001)
     assert out["unreliable"] is True
 
 
@@ -408,4 +450,5 @@ def test_main_scores_with_reliability_config(
     assert len(records["run_scores"]) == 3
     out = capsys.readouterr().out
     assert "n_runs=3" in out
+    assert "n=3" in out
     assert "stddev=0.0" in out
