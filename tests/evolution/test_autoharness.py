@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 
 import pytest
@@ -423,3 +424,78 @@ def test_run_autoharness_loop_multi_cycle() -> None:
     assert results[1].accepted is True
     assert results[1].cycle_index == 2
     assert results[1].candidate_report.passed is True
+
+
+# ── #701: the LLM harness-synthesis path must actually run ───────────────────
+
+_LLM_SPEC_PAYLOAD = json.dumps({
+    "skill_name": "text_summarizer",
+    "skill_category": "data_processing",
+    "claimed_capabilities": ["Summarize long text"],
+    "test_cases": [
+        {
+            "test_id": "llm_tc_1",
+            "name": "Summarizer returns JSON with a summary key",
+            "input_data": {"task": "summarize"},
+            "expected_behavior": "stdout parses as JSON containing a 'summary' key",
+            "assertions": [
+                {
+                    "assertion_type": "exit_code",
+                    "target": "return_value",
+                    "expected": 0,
+                }
+            ],
+        }
+    ],
+})
+
+
+def test_build_harness_synthesis_prompt_accepts_context() -> None:
+    """(#701) the call site passes context=; the prompt builder must accept it."""
+    prompt = build_harness_synthesis_prompt(
+        {"name": "demo", "category": "coding", "capabilities": ["does x"]},
+        context={"cycle_index": 2, "rationale": "SENTINEL-PITCH"},
+    )
+    assert "does x" in prompt
+    assert "Context:" in prompt
+    assert '"cycle_index": 2' in prompt
+    # A rationale smuggled through context is stripped exactly as skill_def's is.
+    assert "SENTINEL-PITCH" not in prompt
+
+
+def test_synthesize_harness_spec_runs_llm_synthesizer(caplog) -> None:
+    """(#701) the LLM path was dead — a TypeError on context= was swallowed."""
+    skill_dict = {
+        "name": "text_summarizer",
+        "category": "data_processing",
+        "capabilities": ["Summarize long text"],
+    }
+    prompts: list = []
+
+    def fake_synthesizer(prompt: str) -> str:
+        prompts.append(prompt)
+        return _LLM_SPEC_PAYLOAD
+
+    with caplog.at_level(logging.WARNING):
+        spec = synthesize_harness_spec(skill_dict, llm_synthesizer=fake_synthesizer)
+
+    assert len(prompts) == 1, f"llm_synthesizer never called: {caplog.text}"
+    assert "text_summarizer" in prompts[0]
+    assert [tc.test_id for tc in spec.test_cases] == ["llm_tc_1"]
+    assert spec.metadata["synthesized_by"] == "llm"
+    assert "harness synthesis failed" not in caplog.text
+
+
+def test_synthesize_harness_spec_logs_exception_type_on_fallback(caplog) -> None:
+    """(#701) a fallback must name the exception type, not swallow it."""
+    skill_dict = {"name": "demo", "category": "coding", "capabilities": ["does x"]}
+
+    def broken_synthesizer(prompt: str) -> str:
+        raise TypeError("synthesizer exploded")
+
+    with caplog.at_level(logging.WARNING):
+        spec = synthesize_harness_spec(skill_dict, llm_synthesizer=broken_synthesizer)
+
+    assert spec.metadata["synthesized_by"] == "heuristic"
+    assert "TypeError" in caplog.text
+    assert "synthesizer exploded" in caplog.text
