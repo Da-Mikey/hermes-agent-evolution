@@ -18,6 +18,11 @@ from typing import Any, Callable, Dict, List, Optional, Union
 
 logger = logging.getLogger(__name__)
 
+# #701 — which path produced a HarnessSpec. Recorded in ``metadata["synthesized_by"]``
+# so a heuristic harness is distinguishable from an LLM-synthesized one.
+SYNTHESIZED_BY_LLM = "llm"
+SYNTHESIZED_BY_HEURISTIC = "heuristic"
+
 __all__ = [
     "HARNESS_SPEC_JSON_SCHEMA",
     "HARNESS_SYNTHESIS_SYSTEM_PROMPT",
@@ -370,18 +375,31 @@ def _verifier_safe_skill_def(
 
 def build_harness_synthesis_prompt(
     skill_def: Union[Dict[str, Any], str],
+    context: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Build the prompt for synthesizing an evaluation harness spec from a skill definition.
 
     The synthesizer is a verifier — the test cases it writes define what
     "passing" means — so the candidate's justification is stripped first
     (``_verifier_safe_skill_def``); its rationale must not steer its own rubric.
+    Caller-supplied ``context`` is scrubbed with the same rationale stripper (#701).
     """
     parsed = parse_skill_capabilities(_verifier_safe_skill_def(skill_def))
     caps_formatted = (
         "\n".join(f"- {cap}" for cap in parsed["capabilities"])
         or "- General skill execution"
     )
+
+    context_section = ""
+    if context:
+        from evolution.lib.verifier_independence import strip_rationale_fields
+
+        safe_context = strip_rationale_fields(dict(context))
+        if safe_context:
+            context_section = (
+                "\nContext:\n"
+                f"{json.dumps(safe_context, indent=2, sort_keys=True, default=str)}\n"
+            )
 
     return f"""\
 Skill Name: {parsed["name"]}
@@ -390,7 +408,7 @@ Description: {parsed["description"] or "None"}
 
 Declared Capabilities:
 {caps_formatted}
-
+{context_section}
 Task:
 Synthesize an evaluation harness specification in JSON conforming to the HarnessSpec schema.
 Include test cases for nominal execution, boundary conditions, and error states.
@@ -587,10 +605,18 @@ def synthesize_harness_spec(
             if isinstance(spec_data, dict) and "test_cases" in spec_data:
                 spec = HarnessSpec.from_dict(spec_data)
                 spec.passing_threshold = passing_threshold
+                spec.metadata["synthesized_by"] = SYNTHESIZED_BY_LLM
                 return spec
+            logger.warning(
+                "LLM harness synthesis returned no test_cases (got %s); "
+                "falling back to heuristic",
+                type(spec_data).__name__,
+            )
         except Exception as e:
             logger.warning(
-                "LLM harness synthesis failed, falling back to heuristic: %s", e
+                "LLM harness synthesis failed (%s), falling back to heuristic: %s",
+                type(e).__name__,
+                e,
             )
 
     test_cases = _synthesize_category_test_cases(
@@ -607,7 +633,7 @@ def synthesize_harness_spec(
         passing_threshold=passing_threshold,
         metadata={
             "description": parsed.get("description", ""),
-            "synthesized_by": "AUTOHARNESS",
+            "synthesized_by": SYNTHESIZED_BY_HEURISTIC,
             "capabilities_count": len(capabilities),
             "test_cases_count": len(test_cases),
         },
