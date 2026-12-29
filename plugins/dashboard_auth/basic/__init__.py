@@ -260,7 +260,11 @@ def register(ctx) -> None:
     LAST_SKIP_REASON = ""
     kwargs, LAST_SKIP_REASON = register_provider(ctx, logger, _TAG, BasicAuthProvider, _settings)
     if kwargs is not None:
-        logger.info("dashboard-auth-basic: registered password provider (username=%s)", kwargs["username"])
+        # Not the username itself: it often comes from the same credential file as the password, and the
+        # log is shared (``hermes debug share --nous``). The fingerprint still tells two configured users apart.
+        logger.info(
+            "dashboard-auth-basic: registered password provider (username-sha12=%s)",
+            hashlib.sha256(kwargs["username"].encode("utf-8")).hexdigest()[:12])
 
 
 # ---- BEGIN PLUGIN-COMPAT (revert-scheduled; see COMPAT_MANIFEST.md) ----
