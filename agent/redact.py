@@ -16,6 +16,7 @@ from urllib.parse import unquote_plus
 # drift: a blocked file_tools read that falls back to ``cat`` is still caught.
 from agent.file_safety import _BLOCKED_PROJECT_ENV_BASENAMES as _ENV_FILE_BASENAMES
 from agent.redact_connstr import _KV_CONNSTR_GATE_RE, _redact_kv_connection_strings
+from agent.redaction.array_params import mask_array_params
 
 logger = logging.getLogger(__name__)
 
@@ -1206,15 +1207,19 @@ def _redact_query_string(query: str) -> str:
     )
 
 
-def _canonical_url_param_name(name: str) -> str:
-    """Decode a URL parameter name (up to 3 unquote rounds) for case-insensitive matching."""
+def _decode_url_param_name(name: str) -> str:
     decoded = name
     for _ in range(3):
         next_value = unquote_plus(decoded)
         if next_value == decoded:
             break
         decoded = next_value
-    folded = decoded.casefold()
+    return re.sub(r"\A(?:\][0-9]*\[)+", "", decoded[::-1])[::-1]  # drops ``[]``/``[0]``, keeps ``[key]``; reversed: linear
+
+
+def _canonical_url_param_name(name: str) -> str:
+    """Decode a URL parameter name (up to 3 unquote rounds) for case-insensitive matching."""
+    folded = _decode_url_param_name(name).casefold()
     # Preserve policy names that are canonically hyphenated (for example
     # x-amz-signature) before accepting underscore-normalized aliases.
     return folded if folded in _SENSITIVE_QUERY_PARAMS else folded.replace("-", "_")
@@ -1223,9 +1228,10 @@ def _canonical_url_param_name(name: str) -> str:
 def _redact_strict_url_credentials(text: str) -> str:
     """Strict egress-boundary redaction of URL credentials (absolute, relative and
     network references); preserves keys, separators, public params, hosts, paths."""
-    text = _STRICT_URL_PARAM_RE.sub(
-        lambda m: f"{m.group(1)}{m.group(2)}=***"
-        if _canonical_url_param_name(m.group(2)) in _SENSITIVE_QUERY_PARAMS else m.group(0), text)
+    def _mask(m: re.Match) -> str:
+        return f"{m.group(1)}{m.group(2)}=***" if _canonical_url_param_name(m.group(2)) in _SENSITIVE_QUERY_PARAMS else m.group(0)
+    text = _STRICT_URL_PARAM_RE.sub(_mask, text)
+    text = mask_array_params(text, lambda name: _canonical_url_param_name(name) in _SENSITIVE_QUERY_PARAMS)
     return _STRICT_URL_USERINFO_RE.sub("//***:***@", text)
 
 
