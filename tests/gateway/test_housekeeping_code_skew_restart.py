@@ -21,7 +21,7 @@ def _make_runner(running_agents=None):
     return runner
 
 
-def _drive(runner, skew_seq, systemd_ok=True, call_soon=None):
+def _drive(runner, skew_seq, systemd_ok=True, call_soon=None, preflight=(True, "stub")):
     """Run the housekeeping loop until it stops.
 
     ``skew_seq`` is a list of values ``detect_code_skew`` returns on each call;
@@ -51,7 +51,10 @@ def _drive(runner, skew_seq, systemd_ok=True, call_soon=None):
 
     with patch("gateway.code_skew.detect_code_skew", side_effect=fake_skew), patch(
         "hermes_cli.gateway.supports_systemd_services", return_value=systemd_ok
-    ):
+    ), patch(
+        "gateway.code_skew.preflight_tree_importable", return_value=preflight
+    ) as preflight_mock:
+        runner._preflight_mock = preflight_mock
         run._start_gateway_housekeeping(
             stop, adapters=None, loop=FakeLoop(), interval=0, runner=runner
         )
@@ -69,6 +72,48 @@ def test_code_skew_without_systemd_does_not_restart():
     runner = _make_runner()
     _drive(runner, [("aaa1111111", "bbb2222222")], systemd_ok=False)
     runner.request_restart.assert_not_called()
+
+
+def test_skew_into_unimportable_tree_does_not_restart():
+    """#676: the gateway stopped itself into a conflicted checkout and stayed dark
+    10.54 h.  A failed import preflight must keep the working process running."""
+    runner = _make_runner()
+    _drive(
+        runner,
+        [("aaa1111111", "bbb2222222")],
+        systemd_ok=True,
+        preflight=(False, "hermes_cli/auth.py:1392: leftover merge-conflict marker"),
+    )
+    runner.request_restart.assert_not_called()
+    runner._preflight_mock.assert_called_once_with()
+    assert runner._skew_preflight_blocked == "bbb2222222"
+
+
+def test_preflight_failure_is_rechecked_only_when_the_commit_changes():
+    """The compile pass is not free: one preflight per disk revision, and a new
+    revision (someone pushed a fix) gets a fresh look."""
+    runner = _make_runner()
+    _drive(
+        runner,
+        [
+            ("aaa1111111", "bbb2222222"),
+            ("aaa1111111", "bbb2222222"),
+            ("aaa1111111", "ccc3333333"),
+        ],
+        systemd_ok=True,
+        preflight=(False, "broken"),
+    )
+    # Two ticks on the same broken commit -> one preflight; the third tick is a
+    # different commit, so it is checked again (and blocks again).
+    assert runner._preflight_mock.call_count == 2
+    runner.request_restart.assert_not_called()
+
+
+def test_preflight_pass_still_restarts():
+    runner = _make_runner()
+    _drive(runner, [("aaa1111111", "bbb2222222")], systemd_ok=True, preflight=(True, "9 modules compiled"))
+    runner._preflight_mock.assert_called_once_with()
+    runner.request_restart.assert_called_once_with(detached=False, via_service=True)
 
 
 def test_no_code_skew_does_not_restart():

@@ -11,9 +11,29 @@ IO error) the boot snapshot stays ``None`` and detection no-ops — never a fals
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Iterator
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _boot_fingerprint: str | None = None
+
+# Directories a restart preflight has no business compiling: virtualenvs and VCS
+# metadata are not ours, and a syntax error in the test suite cannot stop the
+# gateway from booting.
+_PREFLIGHT_SKIP_DIRS = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        ".tox",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        "tests",
+    }
+)
+_CONFLICT_MARKER_PREFIXES = ("<<<<<<< ", ">>>>>>> ")
 
 
 def _fingerprint() -> str | None:
@@ -86,3 +106,54 @@ def detect_code_skew() -> tuple[str, str] | None:
     if _commit_identity(current) == _commit_identity(_boot_fingerprint):
         return None
     return _short(_boot_fingerprint), _short(current)
+
+
+# ── Restart preflight (#676) ────────────────────────────────────────────────
+#
+# ``detect_code_skew`` compares commit identity only: it will happily ask a
+# working gateway to stop and restart into a checkout that cannot be imported
+# (on 2026-12-24 a half-finished cherry-pick left a conflict marker in
+# ``hermes_cli/auth.py`` and the gateway stayed dark 10.54 h).  Before the
+# serving process is stopped, read every module the new tree would import.
+
+
+def _iter_preflight_modules(root: Path) -> Iterator[Path]:
+    """Yield the ``.py`` files under *root* that a gateway restart would import."""
+    for path in sorted(root.rglob("*.py")):
+        if any(part in _PREFLIGHT_SKIP_DIRS for part in path.relative_to(root).parts[:-1]):
+            continue
+        yield path
+
+
+def preflight_tree_importable(root: Path | None = None) -> tuple[bool, str]:
+    """Can the checkout on disk be imported?  ``(ok, detail)``; *detail* names the
+    first offending file and line, or how many modules were compiled.
+
+    Two checks per module, both from the same read: a leftover merge-conflict
+    marker (``<<<<<<< ``/``>>>>>>> `` at line start — the 2026-12-24 failure was
+    one of those, and a marker inside a string literal would not raise a
+    SyntaxError) and ``compile()`` of the source (a SyntaxError anywhere on the
+    import path means the gateway cannot start on this tree).
+
+    Never raises: an unreadable file is reported as a failure, since a tree we
+    cannot even read is not one to restart into.
+    """
+    base = Path(root) if root is not None else _PROJECT_ROOT
+    checked = 0
+    for path in _iter_preflight_modules(base):
+        rel = path.relative_to(base)
+        try:
+            text = path.read_text(encoding="utf-8", errors="surrogateescape")
+        except OSError as exc:
+            return False, f"{rel}: unreadable ({exc})"
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if line.startswith(_CONFLICT_MARKER_PREFIXES):
+                return False, f"{rel}:{lineno}: leftover merge-conflict marker"
+        try:
+            compile(text, str(rel), "exec", dont_inherit=True)
+        except SyntaxError as exc:
+            return False, f"{rel}:{exc.lineno}: {exc.msg}"
+        except ValueError as exc:
+            return False, f"{rel}: cannot compile ({exc})"
+        checked += 1
+    return True, f"{checked} modules compiled"

@@ -4779,7 +4779,7 @@ def _housekeeping_code_skew(runner, loop) -> None:
     if runner is None or getattr(runner, "_skew_restart_requested", None) is True:
         return
     try:
-        from gateway.code_skew import detect_code_skew
+        from gateway.code_skew import detect_code_skew, preflight_tree_importable
         from hermes_cli.gateway import supports_systemd_services
 
         skew = detect_code_skew()
@@ -4802,6 +4802,27 @@ def _housekeeping_code_skew(runner, loop) -> None:
                     disk_rev,
                 )
             else:
+                # #676: never trade working code for a checkout that cannot be
+                # imported.  On 2026-12-24 a half-finished cherry-pick left a
+                # conflict marker in hermes_cli/auth.py; the restart was granted
+                # and the gateway stayed dark 10.54 h.  Preflight once per disk
+                # revision (the compile pass is not free); a revision already
+                # found broken stays blocked until the checkout moves.
+                if getattr(runner, "_skew_preflight_blocked", None) == disk_rev:
+                    return
+                preflight_ok, preflight_detail = preflight_tree_importable()
+                if not preflight_ok:
+                    logger.error(
+                        "Code skew detected (gateway booted at %s, checkout now "
+                        "at %s) but the checkout is not importable: %s — NOT "
+                        "restarting. The running code works; a restart into "
+                        "this tree would not start.",
+                        boot_rev,
+                        disk_rev,
+                        preflight_detail,
+                    )
+                    runner._skew_preflight_blocked = disk_rev
+                    return
                 logger.warning(
                     "Code skew detected (gateway booted at %s, checkout now "
                     "at %s) — requesting a graceful restart to load new code.",
