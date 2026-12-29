@@ -91,6 +91,41 @@ def clear_stale_git_locks(repo_root: Path, *, min_age_seconds: Optional[int] = N
     )
 
 
+def clear_stale_index_lock(
+    lock_path: Path, *, min_age_seconds: Optional[int] = None
+) -> Optional[int]:
+    """Remove one abandoned ``*.lock`` outside a ``.git`` dir; return its age in seconds.
+
+    :func:`clear_stale_git_locks` only looks inside ``<repo>/.git``.  A checkpoint store
+    stages through a per-project ``GIT_INDEX_FILE`` (``store/indexes/<hash16>``), so its
+    lock is the sibling ``<hash16>.lock`` — a killed ``git add`` leaves a zero-byte one
+    behind and every later checkpoint of that project fails with "File exists" (#702).
+    Same policy as the repo sweep: only a zero-byte lock, older than the age floor, and
+    only while no git process is running.  ``None`` means nothing was removed.
+    """
+    lock_path = Path(lock_path)
+    try:
+        st = lock_path.stat()
+    except OSError:
+        return None
+    if st.st_size != 0:
+        logger.debug(
+            "Not clearing %s: %d bytes on disk is not a dead 0-byte lock",
+            lock_path, st.st_size,
+        )
+        return None
+    age_seconds = int(max(0.0, time.time() - st.st_mtime))
+    removed = _sweep_stale(
+        lock_path.parent, lambda: [lock_path],
+        min_age_seconds=min_age_seconds, default_age=STALE_LOCK_MIN_AGE_SECONDS,
+        skip_msg="git process running; skipping stale index-lock sweep",
+        log_removed=lambda p, _size: logger.warning(
+            "Removed stale 0-byte git lock %s (age %ds)", p, age_seconds
+        ),
+    )
+    return age_seconds if removed else None
+
+
 def clear_stale_tmp_packs(repo_root: Path, *, min_age_seconds: Optional[int] = None) -> List[str]:
     """Remove aborted-transfer temp pack files; same contract as clear_stale_git_locks.
 

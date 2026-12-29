@@ -27,6 +27,7 @@ from hermes_cli.gitlock import (
     LOCK_NAMES,
     STALE_LOCK_MIN_AGE_SECONDS,
     clear_stale_git_locks,
+    clear_stale_index_lock,
 )
 
 
@@ -113,3 +114,51 @@ def test_clear_noop_on_non_repo(tmp_path: Path) -> None:
 
 def test_clear_noop_with_no_locks(repo: Path) -> None:
     assert clear_stale_git_locks(repo) == []
+
+
+# ── #702: a per-project index lock lives OUTSIDE .git (checkpoint store) ─────
+
+def test_clear_stale_index_lock_removes_old_zero_byte_lock(
+    tmp_path: Path, no_git_running: None,
+) -> None:
+    lock = tmp_path / "99559bc46e32b730.lock"
+    _touch(lock, STALE_LOCK_MIN_AGE_SECONDS + 60)
+    age = clear_stale_index_lock(lock)
+    assert age is not None and age >= STALE_LOCK_MIN_AGE_SECONDS
+    assert not lock.exists()
+
+
+def test_clear_stale_index_lock_keeps_young_lock(
+    tmp_path: Path, no_git_running: None,
+) -> None:
+    lock = tmp_path / "fresh.lock"
+    _touch(lock, 5)
+    assert clear_stale_index_lock(lock) is None
+    assert lock.exists()
+
+
+def test_clear_stale_index_lock_keeps_lock_while_git_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hermes_cli.gitlock as gitlock
+
+    monkeypatch.setattr(gitlock, "_git_proc_running", lambda: True)
+    lock = tmp_path / "busy.lock"
+    _touch(lock, STALE_LOCK_MIN_AGE_SECONDS + 60)
+    assert clear_stale_index_lock(lock) is None
+    assert lock.exists()
+
+
+def test_clear_stale_index_lock_refuses_non_zero_byte_lock(
+    tmp_path: Path, no_git_running: None,
+) -> None:
+    lock = tmp_path / "written.lock"
+    lock.write_bytes(b"index content")
+    old = time.time() - (STALE_LOCK_MIN_AGE_SECONDS + 60)
+    os.utime(lock, (old, old))
+    assert clear_stale_index_lock(lock) is None
+    assert lock.exists()
+
+
+def test_clear_stale_index_lock_absent_file_is_noop(tmp_path: Path) -> None:
+    assert clear_stale_index_lock(tmp_path / "missing.lock") is None

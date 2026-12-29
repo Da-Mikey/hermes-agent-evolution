@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -14,6 +15,7 @@ from tools.checkpoint_manager import (
     _init_store,
     _run_git,
     _git_env,
+    _index_path,
     _project_hash,
     _store_path,
     _ref_name,
@@ -1437,3 +1439,74 @@ class TestSessionDiff:
         assert result["success"] is True
         assert "feature.py" in result["diff"]
         assert "+x = 1" in result["diff"]
+
+
+# =========================================================================
+# #702 — a dead 0-byte <hash16>.lock in store/indexes/ blocked every later checkpoint
+# =========================================================================
+
+class TestStaleIndexLockRecovery:
+    @staticmethod
+    def _lock_for(checkpoint_base, work_dir):
+        index_file = _index_path(_store_path(checkpoint_base), _project_hash(str(work_dir)))
+        return Path(f"{index_file}.lock")
+
+    @staticmethod
+    def _write_lock(lock: Path, age_seconds: float, size: int = 0) -> None:
+        lock.write_bytes(b"\0" * size)
+        old = time.time() - age_seconds
+        os.utime(lock, (old, old))
+
+    def _mgr(self, checkpoint_base, monkeypatch):
+        import hermes_cli.gitlock as gitlock
+
+        monkeypatch.setattr("tools.checkpoint_manager.CHECKPOINT_BASE", checkpoint_base)
+        # Pin the process guard: a parallel test's `git` would otherwise make the sweep
+        # (correctly) refuse and the assertion would fail for an unrelated reason.
+        monkeypatch.setattr(gitlock, "_git_proc_running", lambda: False)
+        return CheckpointManager(enabled=True, max_snapshots=50)
+
+    def test_stale_zero_byte_index_lock_is_cleared_and_add_retried(
+        self, work_dir, checkpoint_base, monkeypatch, caplog,
+    ):
+        m = self._mgr(checkpoint_base, monkeypatch)
+        assert m.ensure_checkpoint(str(work_dir), "first") is True
+
+        lock = self._lock_for(checkpoint_base, work_dir)
+        self._write_lock(lock, age_seconds=3600)
+        assert lock.exists()
+
+        (work_dir / "main.py").write_text("print('changed')\n")
+        m.new_turn()
+        with caplog.at_level(logging.WARNING):
+            assert m.ensure_checkpoint(str(work_dir), "second") is True
+
+        assert not lock.exists(), "the dead 0-byte lock should have been cleared"
+        assert "stale index lock" in caplog.text
+        assert len(m.list_checkpoints(str(work_dir))) == 2
+
+    def test_young_index_lock_is_kept(self, work_dir, checkpoint_base, monkeypatch):
+        """A lock younger than the age floor may be a live `git add` — never removed."""
+        m = self._mgr(checkpoint_base, monkeypatch)
+        assert m.ensure_checkpoint(str(work_dir), "first") is True
+
+        lock = self._lock_for(checkpoint_base, work_dir)
+        self._write_lock(lock, age_seconds=5)
+
+        (work_dir / "main.py").write_text("print('changed')\n")
+        m.new_turn()
+        assert m.ensure_checkpoint(str(work_dir), "second") is False
+        assert lock.exists()
+
+    def test_non_zero_byte_lock_is_kept(self, work_dir, checkpoint_base, monkeypatch):
+        """Only a dead 0-byte lock is cleared; anything with content is left for a human."""
+        m = self._mgr(checkpoint_base, monkeypatch)
+        assert m.ensure_checkpoint(str(work_dir), "first") is True
+
+        lock = self._lock_for(checkpoint_base, work_dir)
+        self._write_lock(lock, age_seconds=3600, size=64)
+
+        (work_dir / "main.py").write_text("print('changed')\n")
+        m.new_turn()
+        assert m.ensure_checkpoint(str(work_dir), "second") is False
+        assert lock.exists()
