@@ -26,7 +26,7 @@ from typing import Dict, Iterator, List, NamedTuple, Optional, Set, Tuple
 
 from hermes_constants import get_hermes_home
 from hermes_cli._subprocess_compat import windows_hide_flags
-from hermes_cli.gitlock import clear_stale_tmp_packs
+from hermes_cli.gitlock import clear_stale_index_lock, clear_stale_tmp_packs
 from utils import env_int, rmtree_readonly
 
 logger = logging.getLogger(__name__)
@@ -588,6 +588,24 @@ def _stage_all(p: _ProjectRefs) -> Tuple[bool, str, str]:
     return _run_git(["add", "-A"], p.store, p.abs_dir, timeout=_GIT_TIMEOUT * 2, index_file=p.index_file)
 
 
+# #702: git's refusal when a dead <index>.lock is left in the store's indexes dir, e.g.
+# fatal: Unable to create '/home/.../checkpoints/store/indexes/99559bc46e32b730.lock': File exists.
+_INDEX_LOCK_ERROR_RE = re.compile(r"Unable to create '([^']*\.lock)': File exists")
+
+
+def _stale_index_lock_path(p: _ProjectRefs, err: str) -> Optional[Path]:
+    """The per-project index lock git named in a failed ``git add -A``, or None.
+
+    Only the lock that belongs to *this* project's index is returned, so a message
+    naming some other path can never make us delete an unrelated file.
+    """
+    match = _INDEX_LOCK_ERROR_RE.search(err or "")
+    if not match:
+        return None
+    expected = Path(f"{p.index_file}.lock")
+    return expected if Path(match.group(1)) == expected else None
+
+
 def _diff_staged_tree(p: _ProjectRefs, *diff_args: List[str]) -> List[Tuple[bool, str, str]]:
     """Stage the working tree (so new files show), run each ``git diff`` variant,
     then point the index back at the ref so it doesn't drift."""
@@ -891,6 +909,18 @@ class CheckpointManager:
 
         # Broad patterns come from the exclude file; oversize paths are dropped post-stage.
         ok, _, err = _stage_all(p)
+        if not ok:
+            # #702: a dead 0-byte <index>.lock in the store's indexes dir blocks every
+            # checkpoint of that project until someone unlinks it. Clear it under
+            # gitlock's age + no-git-running guard, then retry the add once.
+            lock_path = _stale_index_lock_path(p, err)
+            lock_age = clear_stale_index_lock(lock_path) if lock_path is not None else None
+            if lock_age is not None:
+                logger.warning(
+                    "Checkpoint git-add blocked by a stale index lock %s (%ds old) — "
+                    "removed it and retrying", lock_path, lock_age,
+                )
+                ok, _, err = _stage_all(p)
         if not ok:
             # #127: `git add -A` fails rc=128 when the working tree contains
             # directories the agent cannot read (e.g. root-owned
