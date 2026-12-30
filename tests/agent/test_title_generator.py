@@ -244,6 +244,23 @@ class TestGenerateTitle:
         with patch("agent.title_generator.call_llm", return_value=mock_response):
             assert generate_title("help me with something unrelated") is None
 
+    @pytest.mark.parametrize("leak", ["<|channel|>final", "<|open|>response", "Fix login<|end|>",
+                                      '{"title": "<|im_start|>assistant"}', "Fix the login bug " + "x" * 57 + "<|end|>"])
+    def test_rejects_leaked_control_token(self, leak):
+        """A title model that emits its chat-template token instead of a title is rejected (so the
+        next exchange retries); a token the user typed survives. Port of can1357/oh-my-pi#22502."""
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        mock_response.choices[0].message.content = leak
+
+        with patch("agent.title_generator.call_llm", return_value=mock_response):
+            assert generate_title("fix the login bug") is None
+
+        mock_response.choices[0].message.content = "Explain <|endoftext|> token"
+
+        with patch("agent.title_generator.call_llm", return_value=mock_response):
+            assert generate_title("what does <|endoftext|> do?") == "Explain <|endoftext|> token"
+
     def test_friendly_greeting_example_is_allowed(self):
         """'Friendly greeting' is prescribed output for bare greetings, not an
         echo failure — it must pass the guard."""
