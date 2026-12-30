@@ -626,6 +626,25 @@ def _locate_skill(name: str, local_category_name: Optional[str], project_dirs: l
                 "dangerous. It will not load until the repo's skill content changes and passes a re-scan.",
                 hint="Inspect the skill in the repo checkout, or untrust the repo with "
                 "`hermes skills untrust`."), None, None
+    # Hub-install integrity gate (#643): a hub-installed skill's bytes are compared with
+    # the digest recorded in skills/.hub/lock.json on load. A drifted bundle is
+    # re-scanned and re-attested; it is refused only when the re-scan turns up
+    # "dangerous" where the install-time verdict was not.
+    if skill_md is not None and skill_dir is not None:
+        try:
+            from tools.skill_integrity import check_hub_skill_integrity
+            integrity = check_hub_skill_integrity(skill_dir)
+        except Exception:
+            logger.warning("Hub integrity check failed for skill '%s' — skipping", name, exc_info=True)
+            integrity = None
+        if integrity is not None and integrity.blocked:
+            return _fail(
+                f"Skill '{name}' is quarantined: its files changed after install and the "
+                "re-scan now flags the content as dangerous (installed verdict "
+                f"'{integrity.recorded_verdict or 'unrecorded'}', re-scan '{integrity.verdict}').",
+                recorded_hash=integrity.recorded_hash, actual_hash=integrity.actual_hash,
+                hint="Review the skill directory, then reinstall it from the hub with "
+                     "`hermes skills install <name>` to record a fresh scan."), None, None
     if not skill_md or not skill_md.exists():
         all_names = [s["name"] for s in _find_all_skills()]
         did_you_mean = _suggest_skill_names(name, all_names)
