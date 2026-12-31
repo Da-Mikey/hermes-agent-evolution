@@ -87,7 +87,7 @@ class _WindowsJob:
                 self._handle = None
 
 
-_CREDENTIAL_ENV_MARKERS = ("_API_KEY", "_TOKEN", "_SECRET", "PASSWORD", "_CREDENTIALS")
+_CREDENTIAL_ENV_MARKERS = ("_API_KEY", "_TOKEN", "_SECRET", "PASSWORD", "_CREDENTIALS", "_ACCESS_KEY")
 
 
 def server_child_env(base_env: Mapping[str, str]) -> dict[str, str]:
@@ -97,13 +97,19 @@ def server_child_env(base_env: Mapping[str, str]) -> dict[str, str]:
     us — and on Windows they are not merely leaked: the bundled OpenMP runtime died with
     STATUS_HEAP_CORRUPTION during initialisation with one `*_API_KEY` present and loaded fine
     with only that variable removed (#116109, confirmed on a model-free libomp.dll probe).
+    A name can hold one without looking like it (`FAL_KEY`, the names a provider registry entry
+    or an optional-env entry declares), so the provider/tool credential blocklist every other
+    non-terminal child gets is applied here too.
     Everything else (PATH, CUDA_*, HSA_*, OMP_*, TEMP, …) passes through untouched. Applied by
     the llama-server supervisor only: spawn_server is also the generic bounded-probe spawner
     (git / PowerShell / update probes), whose children legitimately need GH_TOKEN, HF_TOKEN, …
     """
+    from tools.environments.local_env_policy import _is_provider_env_blocklisted
+
     return {
         key: value for key, value in base_env.items()
         if not any(marker in key.upper() for marker in _CREDENTIAL_ENV_MARKERS)
+        and not _is_provider_env_blocklisted(key)
     }
 
 
