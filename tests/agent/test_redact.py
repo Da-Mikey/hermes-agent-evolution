@@ -2000,3 +2000,78 @@ class TestPasswordOnlyConnStrings:
             t0 = time.perf_counter()
             redact_sensitive_text(text, force=True)
             assert time.perf_counter() - t0 < 0.5, unit
+
+
+class TestArrayStyleQueryCredentials:
+    """PHP/Rails-style array query keys (``token[]=v``, ``token[0]=v``) hold credentials too.
+
+    Upstream: e3ed411367 b8c91cb23f 97bda5d43a 15c30da9b9 e78e7ecb8a b3fc088535 e302c44f8e
+    868c70f314 21e6503f76 — the scalar URL pattern stops at a literal bracket, so these keys
+    get a pass of their own (``agent/redaction/array_params.py``).
+    """
+
+    @pytest.mark.parametrize("url, expected", [
+        ("https://x.test/cb?access_token[]=BRACKET_SECRET&view=public",
+         "https://x.test/cb?access_token[]=***&view=public"),
+        ("https://x.test/cb?access_token%5B%5D=ENC_SECRET",
+         "https://x.test/cb?access_token%5B%5D=***"),
+        ("https://x.test/cb?access_token%5B0%5D=ENC_INDEX_SECRET&view=public",
+         "https://x.test/cb?access_token%5B0%5D=***&view=public"),
+    ])
+    def test_array_style_query_credentials_are_masked(self, url, expected):
+        assert redact_sensitive_text(url, redact_url_credentials=True) == expected
+
+    @pytest.mark.parametrize("source", [
+        "const token=[];token[0]===42&&next();",
+        "const y=ready?token[0]=1:2;",
+        "if(ok){password[i]=input[i];secret[key]=value}",
+        "function reset!(token);token[]=0;end",
+        "void main(){int[4] token;token[]=42;}",
+    ])
+    def test_indexed_names_in_source_text_remain_unchanged(self, source):
+        """``;name[]=0`` and ``token[0]=`` are statements in program text, not URL keys."""
+        assert redact_sensitive_text(source, redact_url_credentials=True) == source
+
+    def test_public_array_param_does_not_hide_a_credential_in_its_value(self):
+        text = "https://x.test/?urls[]=https://y.test/cb?access_token=SECRET&view=public"
+        assert (redact_sensitive_text(text, redact_url_credentials=True)
+                == "https://x.test/?urls[]=https://y.test/cb?access_token=***&view=public")
+
+    def test_array_credential_nested_in_a_public_array_value_is_masked(self):
+        text = "https://x.test/?urls[]=https://y.test/cb?access_token[]=SECRET&view=public"
+        assert (redact_sensitive_text(text, redact_url_credentials=True)
+                == "https://x.test/?urls[]=https://y.test/cb?access_token[]=***&view=public")
+
+    @pytest.mark.parametrize("text, expected", [
+        ("/cb?access_token[]=abc'tailSECRET&view=public", "/cb?access_token[]=***&view=public"),
+        ("/cb?access_token[]='abcSECRET&view=public", "/cb?access_token[]=***&view=public"),
+        ("open('/cb?access_token[]=abc').strip()", "open('/cb?access_token[]=***').strip()"),
+        ("?items[]=/a?urls[]=/b?token[]=SECRET#frag", "?items[]=/a?urls[]=/b?token[]=***#frag"),
+        ("?access_token[]=ab?view[]=SECRET&view[]=public", "?access_token[]=***&view[]=public"),
+    ])
+    def test_array_value_follows_the_scalar_apostrophe_rule(self, text, expected):
+        assert redact_sensitive_text(text, redact_url_credentials=True) == expected
+
+    def test_public_array_names_are_untouched(self):
+        text = "token_count[]=23&access_tokenized[]=public&token%5B_count=17&token%5B%5D_count=17"
+        assert redact_sensitive_text(text, redact_url_credentials=True) == text
+
+    @pytest.mark.parametrize("amp", ["&amp;", "&AMP;", "&#38;", "&#038;", "&#x26;", "&#X26;"])
+    def test_array_key_after_an_html_escaped_ampersand_is_masked(self, amp):
+        """HTML source writes the separator as an entity; a bare ``;`` stays a statement separator."""
+        text = f'<a href="https://x.test/cb?urls[]=/b?a=1{amp}token[]=SECRET{amp}view[]=public">;token[]=0;'
+        assert (redact_sensitive_text(text, redact_url_credentials=True)
+                == text.replace("SECRET", "***"))
+
+    def test_long_run_of_encoded_bracket_pairs_classifies_in_linear_time(self):
+        text = "/m?a" + "%5B%5D" * 40_000 + "x=1"
+        t0 = time.perf_counter()
+        assert redact_sensitive_text(text, redact_url_credentials=True) == text
+        assert time.perf_counter() - t0 < 2.0
+
+    def test_long_chain_of_public_array_params_is_scanned_in_linear_time(self):
+        chain = "/m" + "?a[]=b" * 40_000
+        t0 = time.perf_counter()
+        assert (redact_sensitive_text(f"{chain}&token[]=SECRET", redact_url_credentials=True)
+                == f"{chain}&token[]=***")
+        assert time.perf_counter() - t0 < 2.0
