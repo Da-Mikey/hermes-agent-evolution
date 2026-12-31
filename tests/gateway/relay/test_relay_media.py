@@ -209,16 +209,16 @@ async def test_download_sends_a_user_agent_on_every_request():
         seen.append(dict(req.headers))
         return _Resp()
 
-    import urllib.request as _ur
+    import gateway.relay.media as _media
 
-    orig = _ur.urlopen
-    _ur.urlopen = _fake_urlopen  # type: ignore[assignment]
+    orig = _media.open_credentialed_url
+    _media.open_credentialed_url = _fake_urlopen  # type: ignore[assignment]
     try:
         c = RelayMediaClient("https://conn.example", "gw1", "sec")
         assert await c.download("https://cdn.discordapp.com/attachments/1/2/v.ogg")
         assert await c.download("https://conn.example/relay/media/deadbeef")
     finally:
-        _ur.urlopen = orig  # type: ignore[assignment]
+        _media.open_credentialed_url = orig  # type: ignore[assignment]
 
     assert len(seen) == 2
     for headers in seen:
@@ -280,9 +280,7 @@ async def test_download_routes_auth_decision_through_is_relay_media_url(monkeypa
         seen.append(dict(req.headers))
         return _Resp()
 
-    import urllib.request as _ur
-
-    monkeypatch.setattr(_ur, "urlopen", _fake_urlopen)
+    monkeypatch.setattr("gateway.relay.media.open_credentialed_url", _fake_urlopen)
     assert await c.download("https://cdn.discordapp.com/attachments/1/2/i.png")
     assert asked[-1] == "https://cdn.discordapp.com/attachments/1/2/i.png"
     assert len(seen) == 1 and "Authorization" not in seen[0]
