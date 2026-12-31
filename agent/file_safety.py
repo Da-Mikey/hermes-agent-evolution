@@ -374,6 +374,12 @@ _CREDENTIAL_FILE_NAMES = (
     os.path.join("auth", "google_oauth.json"), os.path.join("cache", "bws_cache.json"),
 )
 
+# Home-root single-file credential stores. Also hidden by the dashboard Files API
+# (hermes_cli.web_routers.files); agent/redact.py treats a read of one as secret-bearing
+# output. ``_netrc`` is the name curl and git use on Windows.
+# (Backported from upstream 00a2a374317.)
+HOME_CREDENTIAL_FILES = (".netrc", "_netrc", ".pgpass", ".npmrc", ".pypirc", ".git-credentials")
+
 # Directory-prefix read denies under HERMES_HOME / <root>: (subdir, message for
 # the directory itself, message for a file inside). browser-profile/ is a copy
 # of the user's Cookies / Login Data — the same credential class as auth.json.
