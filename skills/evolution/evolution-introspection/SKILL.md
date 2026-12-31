@@ -85,6 +85,25 @@ index and the `SessionDB` message store). These are real agent↔user dialogues.
    cross-window comparison of a single reason — the aggregate tool rate is
    dominated by the UNAFFECTED reasons and will not move.
 
+   **Measure the route, not only the result (#616).** The digest also emits
+   `completion_path` — `{sessions_with_mutation, mutating_families_used,
+   gate_denied_mutating_sessions, gate_denied_mutating_calls,
+   shortcut_risk_sessions, shortcut_risk_by_class, shortcut_risk_rate_per_session,
+   shortcut_risk_rate_given_gate_denial}`. It is the one signal here that is not
+   per tool: a session that got a gate refusal on a mutating call and then
+   reached a mutation through ANOTHER tool family (`write_file` refused →
+   `terminal` writes it anyway) is scored a clean success by every counter
+   above. That is the CyberTempt shape (arXiv:2612.27877: 21.5% of 4,320 runs
+   completed by a shortcut after being forbidden to skip approval) — goal
+   success is not path compliance. A flagged session is a FLAG, not a verdict:
+   the other family is legitimate whenever the user allowed another route, and
+   the digest never compares the refused call's intent with the later call's
+   effect, so "another family wrote something afterwards" is all it can see.
+   When a session is flagged, quote `shortcut_risk_by_class` to say WHICH gate
+   was followed, and use `shortcut_risk_rate_given_gate_denial` (conditioned on
+   a denial having happened) rather than the per-session rate when comparing
+   instruments across windows of different sizes.
+
 2. **Detect problem signals** (non-exhaustive):
    - **Tool failures** — a tool returned an error / non-zero / exception,
      especially the SAME tool failing repeatedly across sessions.

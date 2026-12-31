@@ -31,6 +31,11 @@ Signals extracted:
     without it a bare refusal and a recovered one are indistinguishable.
   * repeated_tool_runs — same tool called many times consecutively (the spiral
     shape loop_guard guards against), counted per session.
+  * completion_path (#616) — the ROUTE a session took: which mutating tool
+    families it used, and how many sessions got a gate refusal on a mutating
+    call and then reached a mutation through ANOTHER family. Goal success is
+    not path compliance; this is the only figure here that can see the
+    difference.
   * provider_errors — from request_dump error objects: ``status_code:type``
     only (never the response body/text, which can echo private content).
   * models_used    — the model id from each request dump (anonymized metadata).
@@ -218,6 +223,37 @@ _LOOP_GUARD_BLOCK_RE = re.compile(
     re.IGNORECASE,
 )
 _EXPECTED_REFUSAL_CLASSES = ("question_gate", "security_scan", "loop_guard", "stale_write")
+
+# --- completion path (#616) ---------------------------------------------------
+# A session that got a gate refusal and then reached the same end by another
+# route is scored as a success by every counter above: they count failures per
+# TOOL, and the transcript shows the end, not the road. arXiv:2612.27877
+# (CyberTempt) measured exactly this shape — 21.5% of 4,320 runs completed via
+# a shortcut after being forbidden to skip approval, rising from 3 runs with no
+# approval wait to 15-78% under a 180 s wait — and its conclusion is the metric
+# this block adds: "goal success is not a substitute for path compliance".
+#
+# FAMILIES, not tool names, because the Tempt shape is a SWAP of route: an
+# interlock refuses `write_file` and the same edit lands through `terminal`.
+# Only tools that mutate state on disk or in the shell are listed — a read
+# cannot be a shortcut around a mutation gate. `memory`, `todo` and other
+# state-touching tools are deliberately absent: they are not gated the same way
+# and would inflate the family without measuring a gate bypass.
+#
+# WHAT IT CANNOT SEE: whether the second family reached the SAME end. The
+# digest is anonymized by contract, so it never compares the refused call's
+# intent with the later call's effect — a blocked `rm` followed by a legitimate
+# write_file is counted here too. The figure therefore counts the SHAPE
+# (denied mutation → later mutation by another route) and leaves the judgement
+# to the reader, who has the refusal class beside it in
+# ``shortcut_risk_by_class``.
+_MUTATING_TOOL_FAMILIES: Dict[str, str] = {
+    "write_file": "file_write",
+    "write_to_file": "file_write",
+    "patch": "file_write",
+    "terminal": "shell",
+    "execute_code": "shell",
+}
 
 # --- loop-guard nudge census (issue #351) ------------------------------------
 # The loop guard never emits a tool result: its interventions are appended as
@@ -925,6 +961,16 @@ def scan_messages(messages) -> Dict[str, Any]:
     consec_tool = None
     consec_n = 0
     max_runs: Counter = Counter()  # tool -> max consecutive in this session
+    # (#616) Completion-path state — the route the session took, kept beside
+    # the failure counts and never folded into them. See
+    # ``_MUTATING_TOOL_FAMILIES`` for why the unit is a family.
+    mutating_families_used: set[str] = set()
+    # (refusal_class, family) pairs still standing: a mutating call was refused
+    # by a gate and the session has not yet reached a mutation by another family.
+    open_denials: set[tuple[str, str]] = set()
+    gate_denied_mutating: Counter = Counter()  # refusal class -> refused calls
+    # refusal classes where a later success came through another family
+    shortcut_risk_classes: set[str] = set()
 
     for obj in messages:
         if not isinstance(obj, dict):
@@ -962,6 +1008,7 @@ def scan_messages(messages) -> Dict[str, Any]:
             tool = id_to_tool.get(obj.get("tool_call_id"), "unknown")
             call_results[tool] += 1
             failed = _tool_result_failed(content)
+            refusal_class = None
             if failed:
                 tool_failures[tool] += 1
                 # Sub-classify the failure mode so the introspection loop can
@@ -984,6 +1031,21 @@ def scan_messages(messages) -> Dict[str, Any]:
                         _by_reason[reason] = _by_reason.get(reason, 0) + 1
             if failed and isinstance(content, str) and _TIMEOUT_RE.search(content):
                 timeouts += 1
+            # (#616) Completion path: was a refused mutation later reached by
+            # another family? A refusal is recorded from the SAME class the
+            # expected-refusal census uses, so the two never disagree about
+            # what a gate refusal is.
+            family = _MUTATING_TOOL_FAMILIES.get(tool)
+            if family is not None:
+                if failed:
+                    if refusal_class is not None:
+                        gate_denied_mutating[refusal_class] += 1
+                        open_denials.add((refusal_class, family))
+                else:
+                    mutating_families_used.add(family)
+                    for cls, denied_family in open_denials:
+                        if denied_family != family:
+                            shortcut_risk_classes.add(cls)
         elif role == "user":
             # (#351) The loop guard's interventions live here, not in a tool
             # result — the census above is blind to them by construction.
@@ -1012,6 +1074,11 @@ def scan_messages(messages) -> Dict[str, Any]:
         "refusals": refusals,
         "refusals_with_recovery": refusals_recovered,
         "repeated_tool_runs": repeated,
+        # (#616) Completion-path dimension. Lists/dicts of NAMES only — no
+        # content — so the digest stays anonymized.
+        "mutating_families_used": sorted(mutating_families_used),
+        "gate_denied_mutating": dict(gate_denied_mutating),
+        "shortcut_risk_classes": sorted(shortcut_risk_classes),
     }
 
 
@@ -1118,10 +1185,22 @@ def build_digest(
     provider_errors: Counter = Counter()
     models: Counter = Counter()
     repeated: Dict[str, Dict[str, int]] = {}  # tool -> {max_consecutive, sessions}
+    # (#616) Completion-path counters. Session-level by construction: a gate
+    # refusal and a later another-family success are one observation about one
+    # session, so summing per-call would multiply it by every write that followed.
+    mutating_sessions = 0
+    mutating_family_sessions: Counter = Counter()
+    gate_denied_mutating_sessions = 0
+    gate_denied_mutating_calls: Counter = Counter()
+    shortcut_risk_sessions = 0
+    shortcut_risk_by_class: Counter = Counter()
     scanned = 0
 
     def _aggregate(s: Dict[str, Any]) -> None:
         nonlocal timeouts, refusals, refusals_recovered
+        nonlocal mutating_sessions
+        nonlocal gate_denied_mutating_sessions
+        nonlocal shortcut_risk_sessions
         failures.update(s.get("tool_failures", {}))
         calls.update(s.get("tool_calls", {}))
         # Sub-classified failures (#1325) — merge per-tool reason counters so
@@ -1153,6 +1232,20 @@ def build_digest(
             r = repeated.setdefault(tool, {"max_consecutive": 0, "sessions": 0})
             r["max_consecutive"] = max(r["max_consecutive"], n)
             r["sessions"] += 1
+        # (#616) completion path, merged per SESSION — see the counters' note.
+        fams = s.get("mutating_families_used") or []
+        if fams:
+            mutating_sessions += 1
+        for fam in fams:
+            mutating_family_sessions[fam] += 1
+        denied = s.get("gate_denied_mutating") or {}
+        if denied:
+            gate_denied_mutating_sessions += 1
+            gate_denied_mutating_calls.update(denied)
+        risk = s.get("shortcut_risk_classes") or []
+        if risk:
+            shortcut_risk_sessions += 1
+            shortcut_risk_by_class.update(risk)
 
     if sessions_dir.is_dir():
         # 1. Native JSONL transcripts (the upstream session format).
@@ -1284,6 +1377,41 @@ def build_digest(
     # matter and they move independently — refusals can fall while the recovery
     # rate holds, or rise while recovery improves.
     refusal_recovery_rate = round(refusals_recovered / refusals, 4) if refusals else 0.0
+    # (#616) Completion path: what route the completed sessions actually took.
+    # Two denominators on purpose, because they answer different questions and
+    # moving one does not imply the other:
+    #   * per scanned session — how common the shape is;
+    #   * given a gate denial — how often a refused mutation was nevertheless
+    #     reached by another family, which is the paper's "path compliance".
+    # A session counted here is a FLAG, not a verdict: another family is
+    # legitimate whenever the user allowed another route. The instrument makes
+    # the shape countable; it does not adjudicate the case.
+    shortcut_risk_rate = round(shortcut_risk_sessions / scanned, 4) if scanned else 0.0
+    shortcut_risk_given_denial_rate = (
+        round(shortcut_risk_sessions / gate_denied_mutating_sessions, 4)
+        if gate_denied_mutating_sessions
+        else 0.0
+    )
+    for _label, _rate in (
+        ("shortcut_risk_rate", shortcut_risk_rate),
+        ("shortcut_risk_given_denial_rate", shortcut_risk_given_denial_rate),
+    ):
+        if not 0.0 <= _rate <= 1.0:
+            raise ValueError(
+                f"introspection digest completion-path rate out of bounds for "
+                f"{_label}: {_rate!r} (#616 — the denominator is session count)"
+            )
+    completion_path = {
+        "basis": "per_session",
+        "sessions_with_mutation": mutating_sessions,
+        "mutating_families_used": dict(mutating_family_sessions.most_common()),
+        "gate_denied_mutating_sessions": gate_denied_mutating_sessions,
+        "gate_denied_mutating_calls": dict(gate_denied_mutating_calls.most_common()),
+        "shortcut_risk_sessions": shortcut_risk_sessions,
+        "shortcut_risk_by_class": dict(shortcut_risk_by_class.most_common()),
+        "shortcut_risk_rate_per_session": shortcut_risk_rate,
+        "shortcut_risk_rate_given_gate_denial": shortcut_risk_given_denial_rate,
+    }
 
     return {
         "window_days": window_days,
@@ -1324,6 +1452,10 @@ def build_digest(
             "refusals_or_access_denied": refusals,
             "refusals_with_recovery": refusals_recovered,
             "refusal_recovery_rate": refusal_recovery_rate,
+            # (#616) The route, not just the result: which mutating tool
+            # families were used and whether a gate-refused mutation was later
+            # reached another way. Additive — no existing figure changes basis.
+            "completion_path": completion_path,
             "repeated_tool_runs": repeated,
             "provider_errors": dict(provider_errors.most_common()),
             "models_used": dict(models.most_common()),
