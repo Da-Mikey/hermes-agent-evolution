@@ -33,7 +33,9 @@ Scorecard schema (both graders produce the same shape):
     "n_runs": int,           # evaluations per cycle (1 = legacy single run)
     "mean_score": float,     # mean overall_percentage across the runs
     "stddev": float,         # population stddev of overall_percentage
-    "pass_at_k": float,      # chance of >= k successful runs out of n_runs
+    "pass_at_k": float,      # unbiased pass@k: at least 1 of k drawn runs succeeds
+    "n": int,                # sample count the pass@k estimate rests on
+    "degenerate": bool,      # True when all n runs agree (c in {0, n})
     "unreliable": bool,      # True when stddev exceeded the variance threshold
     "run_scores": [float],   # per-run overall_percentage values
   }
@@ -1629,7 +1631,7 @@ RUBRIC_RELIABILITY_DEFAULTS: Dict[str, Any] = {
     "n_runs": 3,  # evaluations per cycle (1 = legacy single-run, 2-10 = N-run)
     "temperature": 0.7,  # sampling temperature (> 0) for run diversity
     "variance_threshold": 10.0,  # stddev of overall_percentage that flags unreliable
-    "pass_at_k": 1,  # k for pass@k: chance of >= k successful runs out of n_runs
+    "pass_at_k": 1,  # k for pass@k: chance >= 1 of k drawn runs succeeds
     "success_threshold": 50.0,  # a run succeeds when overall_percentage >= this
 }
 
@@ -1720,6 +1722,39 @@ def load_rubric_config(config_path: Optional[Path] = None) -> Dict[str, Any]:
     return config
 
 
+def pass_hat_k(n: int, c: int, k: int) -> float:
+    """Unbiased pass@k: chance at least one of ``k`` drawn runs succeeds.
+
+    ``n`` observed runs, ``c`` of them successes. Drawing ``k`` of the ``n``
+    runs uniformly without replacement, the probability that at least one
+    drawn run succeeds is the hypergeometric tail
+
+        1 - C(n - c, k) / C(n, k)
+
+    — the unbiased estimator (Chen et al. 2021, the HumanEval pass@k), as
+    opposed to plugging the observed rate p = c/n into a binomial tail, which
+    is optimistic: n=10, c=5, k=2 reads 0.989 instead of 0.778.
+
+    Degenerate inputs: k <= 0 returns 1.0 (the pre-existing contract for
+    pass_at_k <= 0); k > n returns 0.0 (cannot draw k from n); c is clamped
+    to [0, n]; when n - c < k the numerator is C(0..k-1, k) = 0 so the
+    result is 1.0 — there are fewer than k failures, so a draw of k must
+    include a success.
+    """
+    n = int(n)
+    k = int(k)
+    if n <= 0:
+        return 0.0
+    c = max(0, min(int(c), n))
+    if k <= 0:
+        return 1.0
+    if k > n:
+        return 0.0
+    if n - c < k:
+        return 1.0
+    return 1.0 - math.comb(n - c, k) / math.comb(n, k)
+
+
 def compute_reliability(
     scores: Sequence[float],
     *,
@@ -1732,10 +1767,18 @@ def compute_reliability(
     ``mean_score`` / ``stddev`` are the arithmetic mean and the population
     standard deviation of the per-run ``overall_percentage`` values
     (population: divide by n — we observe ALL runs, not a sample).
-    ``pass_at_k`` is the chance that at least ``k`` of the ``n_runs``
-    succeed, where a run succeeds when its percentage is >=
-    ``success_threshold``: the observed success rate p = successes / n is
-    plugged into the binomial tail P(X >= k), X ~ Binomial(n, p).
+
+    ``pass_at_k`` is the UNBIASED pass@k (P038): with c of the n runs
+    clearing ``success_threshold``, the chance that at least one of k runs
+    drawn without replacement succeeds, 1 - C(n-c, k)/C(n, k), see
+    :func:`pass_hat_k`. It replaces the plug-in binomial tail
+    P(X >= k), X ~ Binomial(n, c/n), which overstated the same fixture
+    (n=10, c=5, k=2: 0.989 vs 0.778).
+
+    ``n`` is the sample count the estimate rests on; ``degenerate`` is True
+    when every run agrees (c in {0, n}, or n == 0) — the estimate is pinned
+    at 0.0/1.0 and carries no information about the tail.
+
     ``unreliable`` is True when stddev exceeds ``variance_threshold``.
     A single run (n == 1) has stddev 0.0 and can never be unreliable.
     """
@@ -1746,26 +1789,21 @@ def compute_reliability(
             "mean_score": 0.0,
             "stddev": 0.0,
             "pass_at_k": 0.0,
+            "n": 0,
+            "degenerate": True,
             "unreliable": False,
         }
     mean = sum(scores) / n
     stddev = math.sqrt(sum((s - mean) ** 2 for s in scores) / n) if n > 1 else 0.0
     successes = sum(1 for s in scores if s >= success_threshold)
-    p = successes / n
-    if pass_at_k <= 0:
-        pass_prob = 1.0  # "at least 0 successes" is certain
-    elif pass_at_k > n:
-        pass_prob = 0.0
-    else:
-        pass_prob = sum(
-            math.comb(n, j) * (p**j) * ((1.0 - p) ** (n - j))
-            for j in range(pass_at_k, n + 1)
-        )
+    pass_prob = pass_hat_k(n, successes, pass_at_k)
     return {
         "n_runs": n,
         "mean_score": round(mean, 1),
         "stddev": round(stddev, 1),
         "pass_at_k": round(pass_prob, 3),
+        "n": n,
+        "degenerate": successes in (0, n),
         "unreliable": stddev > variance_threshold,
     }
 
@@ -1852,6 +1890,8 @@ def aggregate_scorecards(
     base["mean_score"] = rel["mean_score"]
     base["stddev"] = rel["stddev"]
     base["pass_at_k"] = rel["pass_at_k"]
+    base["n"] = rel["n"]
+    base["degenerate"] = rel["degenerate"]
     base["unreliable"] = rel["unreliable"]
     base["run_scores"] = pcts
     if rel["unreliable"]:
@@ -1983,7 +2023,9 @@ def main(argv: List[str]) -> int:
     flags = " | ".join(scorecard["flags"][:2]) if scorecard["flags"] else "ok"
     reliability = (
         f"n_runs={scorecard['n_runs']} mean={scorecard['mean_score']} "
-        f"stddev={scorecard['stddev']} pass@k={scorecard['pass_at_k']}"
+        f"stddev={scorecard['stddev']} n={scorecard['n']} "
+        f"pass@k={scorecard['pass_at_k']}"
+        + (" DEGENERATE" if scorecard.get("degenerate") else "")
         + (" UNRELIABLE" if scorecard["unreliable"] else "")
     )
     print(
