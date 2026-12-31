@@ -267,3 +267,63 @@ def test_worktree_add_from_origin_base_does_not_track(client, repo_with_remote):
         cwd=repo_with_remote, capture_output=True, text=True,
     )
     assert probe.returncode != 0
+
+
+# --- diff routes read a file, so they follow the /api/fs read policy ---------
+# A diff of an untracked target comes back as an all-add patch, i.e. the file's
+# contents. Before the guard, /api/git/review/diff and /api/git/file-diff read
+# whatever path the request named: a credential file, an absolute path outside
+# the repository, or an in-repo symlink that leaves it.
+
+
+@pytest.mark.parametrize("route", ["/api/git/review/diff", "/api/git/file-diff"])
+def test_diff_route_refuses_credential_file_outside_repo(client, repo, tmp_path, route):
+    secret = tmp_path / ".env"
+    secret.write_text("API_KEY=sk-live-should-never-be-diffed\n", encoding="utf-8")
+
+    resp = client.get(route, params={"path": str(repo), "file": str(secret)})
+
+    assert resp.status_code == 403, resp.text
+    assert "secret" not in resp.text.lower() or "not allowed" in resp.text.lower()
+
+
+@pytest.mark.parametrize("route", ["/api/git/review/diff", "/api/git/file-diff"])
+def test_diff_route_refuses_absolute_path_outside_repo(client, repo, tmp_path, route):
+    outside = tmp_path / "notes.txt"
+    outside.write_text("not part of any repository\n", encoding="utf-8")
+
+    resp = client.get(route, params={"path": str(repo), "file": str(outside)})
+
+    assert resp.status_code == 403, resp.text
+    assert "outside the repository" in resp.text
+
+
+@pytest.mark.parametrize("route", ["/api/git/review/diff", "/api/git/file-diff"])
+def test_diff_route_refuses_parent_traversal_outside_repo(client, repo, route):
+    (repo.parent / "notes.txt").write_text("sibling checkout secret\n", encoding="utf-8")
+
+    resp = client.get(route, params={"path": str(repo), "file": "../notes.txt"})
+
+    assert resp.status_code == 403, resp.text
+    assert "outside the repository" in resp.text
+
+
+@pytest.mark.parametrize("route", ["/api/git/review/diff", "/api/git/file-diff"])
+@pytest.mark.skipif(not hasattr(__import__("os"), "symlink"), reason="no symlinks")
+def test_diff_route_refuses_symlink_leaving_the_repo(client, repo, tmp_path, route):
+    outside = tmp_path / "outside-secret.txt"
+    outside.write_text("outside the work tree\n", encoding="utf-8")
+    (repo / "escape.txt").symlink_to(outside)
+
+    resp = client.get(route, params={"path": str(repo), "file": "escape.txt"})
+
+    assert resp.status_code == 403, resp.text
+
+
+@pytest.mark.parametrize("route", ["/api/git/review/diff", "/api/git/file-diff"])
+def test_diff_route_still_serves_a_tracked_modification(client, repo, route):
+    """Control: the guard must not turn the review pane into a blanket deny."""
+    resp = client.get(route, params={"path": str(repo), "file": "a.txt"})
+
+    assert resp.status_code == 200, resp.text
+    assert "three" in resp.json()["diff"]
