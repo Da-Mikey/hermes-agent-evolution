@@ -58,6 +58,8 @@ MAX_DERIVED_TITLE_CHARS = 48
 # answer-shaped output guard in generate_title; port of can1357/oh-my-pi#7306). 12 leaves headroom for
 # legitimate wordy titles while excluding full-sentence answers.
 _MAX_TITLE_WORDS = 12
+# Chat-template control tokens (``<|channel|>``, ``<|im_end|>``): a title model that leaks one has not titled.
+_CONTROL_TOKEN_RE = re.compile(r"<\|[^|<>\s]{1,40}\|>")
 # Output budget for the title call: room for a fenced/prefixed JSON reply and for a reasoning model that
 # thinks despite the thinking-disabled request, without letting a runaway reply burn minutes.
 TITLE_MAX_TOKENS = 512
@@ -461,7 +463,8 @@ def generate_title(
             reasoning_config={"enabled": False},
         )
         message = response.choices[0].message
-        title = _clean_title(_extract_title_text(message.content or "") or _title_from_reasoning(message))
+        raw_title_text = _extract_title_text(message.content or "") or _title_from_reasoning(message)
+        title = _clean_title(raw_title_text)
         # Answer-shaped output guard: titling is a 3-7 word task, so a title with many words is a model that
         # ignored the task and answered the user's message instead ("I don't have context on X — that's not
         # something I recognize..."). Truncating would store half an assistant blob as the session title,
@@ -481,6 +484,12 @@ def generate_title(
         # example). Port of QwenLM/qwen-code#9709.
         if title is not None and _is_prompt_example_echo(title):
             logger.debug("Rejecting prompt-example echo title: %r", title)
+            return None
+        # Leaked chat-template token (``<|channel|>final``): reject so the next exchange retries, unless the
+        # user's own message carries it (a question about ``<|endoftext|>``). Read before _clean_title's
+        # 80-char cut, which can split the token. Port of can1357/oh-my-pi#22502.
+        if title is not None and any(tok not in user_snippet for tok in _CONTROL_TOKEN_RE.findall(raw_title_text or "")):
+            logger.debug("Rejecting title with a leaked control token: %r", title)
             return None
         return title
     except Exception as e:
