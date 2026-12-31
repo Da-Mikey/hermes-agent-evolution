@@ -12,7 +12,7 @@ import shlex
 import tempfile
 import unicodedata
 
-from tools.approval_ansi_c import _is_shell_comment_start, expand_ansi_c_quotes
+from tools.approval_ansi_c import _is_shell_comment_start, escape_bytes_as_text, expand_ansi_c_quotes
 from tools.approval_home_fold import (
     _fold_home_prefixes,
     _rewrite_resolved_hermes_home,
@@ -242,7 +242,9 @@ def _check_sudo_stdin_guard(command: str) -> tuple:
     """Detect ``sudo -S`` without configured SUDO_PASSWORD -> (is_blocked, description). When
     SUDO_PASSWORD is set, ``_transform_sudo_command`` injects ``-S`` itself, so this guard only
     fires when the LLM wrote it explicitly."""
-    if "SUDO_PASSWORD" not in os.environ and _SUDO_STDIN_RE.search(_normalize_command_for_detection(command).lower()):
+    if "SUDO_PASSWORD" not in os.environ and any(
+            _SUDO_STDIN_RE.search(_normalize_command_for_detection(text).lower())
+            for text in dict.fromkeys((command, escape_bytes_as_text(command)))):
         return (True, "sudo password guessing via stdin (sudo -S)")
     return (False, None)
 
@@ -1598,6 +1600,18 @@ def _deny_command_variants(command: str):
 
 
 def _command_detection_variants(command: str):
+    """Variants of *command* for pattern matching, scanned both as written and as the shell reads a
+    command holding terminal escape bytes (typescript-escape hidden text is invisible to a terminal
+    but runs in the shell)."""
+    seen: set[str] = set()
+    for text in dict.fromkeys((command, escape_bytes_as_text(command))):
+        for variant in _single_command_detection_variants(text):
+            if variant not in seen:
+                seen.add(variant)
+                yield variant
+
+
+def _single_command_detection_variants(command: str):
     # Mask quoted newlines BEFORE normalization: normalization strips escapes (\" -> ") and ""
     # pairs, corrupting quote tracking (`echo "a\""` becomes an unterminated quote) so masking
     # afterwards could swallow a REAL unquoted newline separator. The raw command carries faithful quote state
@@ -1766,9 +1780,9 @@ def _iter_dangerous_descriptions(command: str, only: frozenset[str] | None = Non
                      or _upload_flag_owned_by_curl_or_wget(command_lower, match.start())
                      for match in pattern_re.finditer(command_lower)):
                 yield description
-    normalized = _normalize_command_for_detection(command)
-    for description, _ in _execution_flag_findings(normalized):
-        yield description
+    for text in dict.fromkeys((command, escape_bytes_as_text(command))):
+        for description, _ in _execution_flag_findings(_normalize_command_for_detection(text)):
+            yield description
     if _is_shell_token_spliced_gateway_lifecycle(command):
         yield _GATEWAY_LIFECYCLE_SPLICE_DESCRIPTION
 
