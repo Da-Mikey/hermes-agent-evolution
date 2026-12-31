@@ -18,12 +18,14 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -253,6 +255,10 @@ Client = Callable[
 # -----------------------------------------------------------------------------
 
 
+_REQUEST_ATTEMPTS = 3
+_RETRY_BACKOFF_SECONDS = 2.0
+
+
 def _make_request(
     url: str, token: str, method: str = "GET", body: Optional[str] = None
 ) -> Tuple[int, str]:
@@ -266,15 +272,33 @@ def _make_request(
     if method != "GET":
         headers["Content-Type"] = "application/json"
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(request, timeout=60) as response:
-            return response.status, response.read().decode("utf-8")
-    except urllib.error.HTTPError as exc:
-        body_text = exc.read().decode("utf-8", errors="ignore") if exc else ""
-        return exc.code, body_text
-    except urllib.error.URLError as exc:
-        print(f"[ci-diagnosis] network error: {exc.reason}", file=sys.stderr)
-        return 0, ""
+    # A transient connection drop (RemoteDisconnected / ConnectionResetError /
+    # TimeoutError) used to escape as an unhandled exception and fail the whole
+    # cron run with exit 1. Ride the blip out with a bounded retry, then treat
+    # the request as failed (status 0) exactly like an unreachable host.
+    for attempt in range(1, _REQUEST_ATTEMPTS + 1):
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                return response.status, response.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            body_text = exc.read().decode("utf-8", errors="ignore") if exc else ""
+            if exc.code >= 500 and attempt < _REQUEST_ATTEMPTS:
+                print(
+                    f"[ci-diagnosis] HTTP {exc.code} (attempt {attempt}/{_REQUEST_ATTEMPTS})",
+                    file=sys.stderr,
+                )
+                time.sleep(_RETRY_BACKOFF_SECONDS * attempt)
+                continue
+            return exc.code, body_text
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            print(
+                f"[ci-diagnosis] network error (attempt {attempt}/{_REQUEST_ATTEMPTS}): {reason}",
+                file=sys.stderr,
+            )
+            if attempt < _REQUEST_ATTEMPTS:
+                time.sleep(_RETRY_BACKOFF_SECONDS * attempt)
+    return 0, ""
 
 
 def _resolve_github_token() -> str:
@@ -391,6 +415,10 @@ def fetch_open_prs(
     url = f"{_GITHUB_API}/repos/{repo}/pulls?state=open&per_page={limit}"
     data = _get(client, url)
     if not isinstance(data, list):
+        print(
+            "[ci-diagnosis] could not list open PRs (API error or unreachable)",
+            file=sys.stderr,
+        )
         return []
     prs: List[PRInfo] = []
     for item in data:
