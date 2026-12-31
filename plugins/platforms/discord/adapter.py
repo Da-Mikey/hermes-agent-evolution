@@ -5792,15 +5792,16 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
             raise ValueError(f"Blocked unsafe attachment URL (SSRF protection): {att.url}")
         import aiohttp
         from gateway.platforms.base import resolve_proxy_url, proxy_kwargs_for_aiohttp
+        from tools.url_safety import create_ssrf_safe_aiohttp_session
         _proxy = resolve_proxy_url(platform_env_var="DISCORD_PROXY")
         _sess_kw, _req_kw = proxy_kwargs_for_aiohttp(_proxy)
-        async with aiohttp.ClientSession(**_sess_kw) as session:
-            async with session.get(
-                att.url, timeout=aiohttp.ClientTimeout(total=30), **_req_kw,
-            ) as resp:
-                if resp.status != 200:
-                    raise Exception(f"HTTP {resp.status}")
-                return await resp.read()
+        async with create_ssrf_safe_aiohttp_session(**_sess_kw) as session:
+            status, data, _headers = await _read_url_image_with_redirect_guard(
+                session, att.url, timeout=aiohttp.ClientTimeout(total=30), request_kwargs=_req_kw,
+            )
+            if status != 200:
+                raise Exception(f"HTTP {status}")
+            return data
 
     async def _cache_simple_media(self, att: Any, content_type: str, kind: str, exts: set, default_ext: str) -> str:
         """Cache an image/audio attachment locally (CDN URLs expire); fall back to the CDN URL."""
