@@ -144,6 +144,7 @@ def _mock_aiohttp_download(raw_bytes: bytes):
     """Return a patch context manager that makes aiohttp return raw_bytes."""
     resp = AsyncMock()
     resp.status = 200
+    resp.headers = {}
     resp.read = AsyncMock(return_value=raw_bytes)
     resp.__aenter__ = AsyncMock(return_value=resp)
     resp.__aexit__ = AsyncMock(return_value=False)
@@ -244,6 +245,7 @@ class TestIncomingDocumentHandling:
 
                     resp = AsyncMock()
                     resp.status = 200
+                    resp.headers = {}
                     resp.read = AsyncMock(return_value=data)
                     resp.__aenter__ = AsyncMock(return_value=resp)
                     resp.__aexit__ = AsyncMock(return_value=False)
