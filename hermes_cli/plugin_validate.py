@@ -326,10 +326,15 @@ def _run_capability_probe(plugin_dir: Path, manifest: dict) -> Tuple[Optional[di
     with tempfile.TemporaryDirectory(prefix="hermes-validate-") as scratch:
         env = dict(os.environ)
         env["HERMES_HOME"] = scratch
+        # The probe imports this tree's ``providers``; name the tree instead of relying on the cwd.
+        repo_root = str(Path(__file__).resolve().parents[1])
+        env["PYTHONPATH"] = os.pathsep.join(p for p in (repo_root, env.get("PYTHONPATH", "")) if p)
         try:
             result = subprocess.run(
                 [
+                    # -P: ``-c`` would put the user's cwd ahead of Hermes and the plugin's imports.
                     sys.executable,
+                    "-P",
                     "-c",
                     _PROBE_SCRIPT,
                     str(plugin_dir),

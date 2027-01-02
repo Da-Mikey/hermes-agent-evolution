@@ -2444,8 +2444,12 @@ def _rotate_worker_log(
 
 def _module_hermes_argv() -> list[str]:
     """Interpreter-bound Hermes CLI invocation (``hermes_cli.main`` is the
-    console-script target — there is no top-level ``hermes`` package)."""
-    return [sys.executable, "-m", "hermes_cli.main"]
+    console-script target — there is no top-level ``hermes`` package).
+
+    ``-P``: the kanban worker runs with cwd set to the task workspace, and a
+    workspace that is a Hermes checkout or worktree must not shadow the
+    installed ``hermes_cli`` (GHSA-48fj-w457-wgp8)."""
+    return [sys.executable, "-P", "-m", "hermes_cli.main"]
 
 
 def _absolute_hermes_path(path: str) -> str:
