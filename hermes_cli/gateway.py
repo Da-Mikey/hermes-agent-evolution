@@ -1094,7 +1094,7 @@ def _spawn_gateway_restart_watcher(old_pid: int, run_argv: list[str]) -> bool:
         """
     ).strip().format(respawn_cwd_literal=json.dumps(respawn_cwd), respawn_env_literal=json.dumps(respawn_env_overlay))
 
-    watcher_argv = [sys.executable, "-c", watcher, str(old_pid), *run_argv]
+    watcher_argv = [sys.executable, "-P", "-c", watcher, str(old_pid), *run_argv]
     devnull = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
     # Same detach for the watcher itself, so closing the terminal doesn't kill it.
     try:
